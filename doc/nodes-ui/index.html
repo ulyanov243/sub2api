@@ -1,0 +1,211 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>节点切换</title>
+<style>
+  :root{
+    --bg:#0e1014; --card:#171a20; --card-h:#1e2229; --line:#262b34;
+    --fg:#e6e9ef; --dim:#8b949e; --accent:#3b82f6; --ok:#22c55e;
+    --warn:#f59e0b; --bad:#ef4444;
+  }
+  *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+  body{margin:0;background:var(--bg);color:var(--fg);
+       font:14px/1.5 -apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC","Microsoft YaHei",sans-serif}
+  header{position:sticky;top:0;z-index:10;background:rgba(14,16,20,.92);
+         backdrop-filter:blur(12px);border-bottom:1px solid var(--line);padding:12px 16px}
+  .row{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+  h1{font-size:15px;margin:0;font-weight:600;letter-spacing:.3px}
+  .now{font-size:12px;color:var(--dim);display:flex;align-items:center;gap:6px}
+  .now b{color:var(--ok);font-weight:600}
+  select,button{font:inherit;color:var(--fg);background:var(--card);border:1px solid var(--line);
+                border-radius:8px;padding:7px 10px;cursor:pointer}
+  button:hover,select:hover{background:var(--card-h)}
+  button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+  button:disabled{opacity:.5;cursor:default}
+  main{padding:14px 16px 40px}
+  .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(190px,1fr));gap:10px}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:11px 12px;
+        cursor:pointer;transition:.12s;display:flex;flex-direction:column;gap:8px;min-height:74px}
+  .card:hover{background:var(--card-h);border-color:#39404d;transform:translateY(-1px)}
+  .card.active{border-color:var(--ok);box-shadow:0 0 0 1px var(--ok) inset}
+  .card .name{font-size:13px;word-break:break-all;line-height:1.35}
+  .card .meta{display:flex;align-items:center;justify-content:space-between;font-size:11px;color:var(--dim)}
+  .pill{padding:2px 7px;border-radius:999px;font-size:11px;font-variant-numeric:tabular-nums;
+        background:#222611;color:var(--dim)}
+  .pill.good{background:rgba(34,197,94,.14);color:#4ade80}
+  .pill.mid{background:rgba(245,158,11,.14);color:#fbbf24}
+  .pill.bad{background:rgba(239,68,68,.14);color:#f87171}
+  .empty{color:var(--dim);padding:28px 4px;text-align:center}
+  .toast{position:fixed;left:50%;bottom:22px;transform:translate(-50%,80px);opacity:0;
+         background:#23272f;border:1px solid var(--line);border-radius:10px;padding:10px 16px;
+         font-size:13px;transition:.22s;pointer-events:none;max-width:90vw}
+  .toast.show{transform:translate(-50%,0);opacity:1}
+  .toast.err{border-color:var(--bad);color:#fca5a5}
+  .hint{font-size:11px;color:var(--dim);margin-top:10px}
+</style>
+</head>
+<body>
+<header>
+  <div class="row">
+    <h1>节点切换</h1>
+    <span class="now">当前：<b id="now">—</b></span>
+    <span style="flex:1"></span>
+    <select id="group" title="策略组"></select>
+    <button id="testAll">全部测速</button>
+    <button id="reload" class="primary">刷新</button>
+  </div>
+</header>
+<main>
+  <div class="grid" id="grid"></div>
+  <div class="hint">点卡片即切换；切换对 Sub2API 容器立即生效。延迟为到 gstatic 的握手耗时。</div>
+</main>
+<div class="toast" id="toast"></div>
+
+<script>
+const API = '/nodesapi';           // nginx 注入鉴权后转发到 mihomo
+const $ = id => document.getElementById(id);
+let groupName = localStorage.getItem('mihomo.group') || 'AI';
+let nodes = [];                    // [{name, hidden}]
+let current = '';
+let testing = false;
+
+const enc = encodeURIComponent;
+const toast = (msg, err) => {
+  const t = $('toast');
+  t.textContent = msg;
+  t.className = 'toast show' + (err ? ' err' : '');
+  clearTimeout(t._h);
+  t._h = setTimeout(() => t.className = 'toast', 2600);
+};
+
+async function api(path, opts = {}) {
+  const r = await fetch(API + path, opts);
+  if (!r.ok) throw new Error('HTTP ' + r.status);
+  const txt = await r.text();
+  return txt ? JSON.parse(txt) : null;
+}
+
+// ---- 策略组列表 ----
+async function loadGroups() {
+  try {
+    const all = await api('/proxies');
+    const groups = Object.values(all.proxies || {})
+      .filter(p => ['Selector', 'URLTest', 'Fallback', 'LoadBalance'].includes(p.type))
+      .map(p => p.name);
+    const sel = $('group');
+    sel.innerHTML = groups.map(g =>
+      `<option value="${g}"${g === groupName ? ' selected' : ''}>${g}</option>`).join('');
+    if (!groups.includes(groupName) && groups.length) {
+      groupName = groups[0];
+      sel.value = groupName;
+    }
+  } catch (e) {
+    toast('读取策略组失败：' + e.message, true);
+  }
+}
+
+// ---- 当前组详情 ----
+async function loadGroup() {
+  const g = await api('/proxies/' + enc(groupName));
+  current = g.now || '';
+  $('now').textContent = current || '—';
+  nodes = (g.all || []).filter(n => n !== 'DIRECT' && n !== 'REJECT');
+  render();
+}
+
+function latencyClass(ms) {
+  if (ms == null) return '';
+  if (ms < 200) return 'good';
+  if (ms < 600) return 'mid';
+  return 'bad';
+}
+
+function render() {
+  const grid = $('grid');
+  if (!nodes.length) { grid.innerHTML = '<div class="empty">该策略组没有可用节点</div>'; return; }
+  grid.innerHTML = nodes.map(n => `
+    <div class="card${n === current ? ' active' : ''}" data-name="${n.replace(/"/g,'&quot;')}">
+      <div class="name">${n}</div>
+      <div class="meta">
+        <span>${n === current ? '使用中' : '点击切换'}</span>
+        <span class="pill" data-pill="${n.replace(/"/g,'&quot;')}">— ms</span>
+      </div>
+    </div>`).join('');
+
+  grid.querySelectorAll('.card').forEach(el => {
+    el.addEventListener('click', () => switchTo(el.dataset.name));
+  });
+}
+
+async function switchTo(name) {
+  if (name === current) return;
+  const card = [...document.querySelectorAll('.card')].find(c => c.dataset.name === name);
+  if (card) card.style.opacity = '.5';
+  try {
+    await api('/proxies/' + enc(groupName), {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name })
+    });
+    toast('已切换到 ' + name);
+    await loadGroup();
+  } catch (e) {
+    toast('切换失败：' + e.message, true);
+    if (card) card.style.opacity = '1';
+  }
+}
+
+function setPill(name, text, cls) {
+  const el = document.querySelector(`[data-pill="${CSS.escape(name)}"]`);
+  if (!el) return;
+  el.textContent = text;
+  el.className = 'pill ' + (cls || '');
+}
+
+async function testNode(name) {
+  setPill(name, '…', '');
+  try {
+    const r = await api(`/proxies/${enc(name)}/delay?timeout=5000&url=` +
+                        enc('https://www.gstatic.com/generate_204'));
+    const ms = r && r.delay;
+    setPill(name, ms ? ms + ' ms' : '超时', latencyClass(ms));
+    return ms;
+  } catch {
+    setPill(name, '失败', 'bad');
+    return null;
+  }
+}
+
+async function testAll() {
+  if (testing) return;
+  testing = true;
+  $('testAll').disabled = true;
+  const queue = [...nodes];
+  const worker = async () => { while (queue.length) await testNode(queue.shift()); };
+  await Promise.all(Array.from({ length: 6 }, worker));
+  testing = false;
+  $('testAll').disabled = false;
+  toast('测速完成');
+}
+
+// ---- 事件 ----
+$('group').addEventListener('change', e => {
+  groupName = e.target.value;
+  localStorage.setItem('mihomo.group', groupName);
+  nodes = []; $('grid').innerHTML = '<div class="empty">加载中…</div>';
+  loadGroup().catch(err => toast('加载失败：' + err.message, true));
+});
+$('reload').addEventListener('click', () => loadGroup().catch(e => toast('刷新失败：' + e.message, true)));
+$('testAll').addEventListener('click', testAll);
+
+// ---- 启动 ----
+(async () => {
+  $('grid').innerHTML = '<div class="empty">加载中…</div>';
+  await loadGroups();
+  try { await loadGroup(); } catch (e) { toast('加载失败：' + e.message, true); }
+})();
+</script>
+</body>
+</html>
