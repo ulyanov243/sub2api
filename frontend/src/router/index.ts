@@ -585,6 +585,18 @@ const routes: RouteRecordRaw[] = [
     }
   },
   {
+    path: '/admin/plus/mihomo',
+    name: 'AdminPlusMihomo',
+    component: () => import('@/views/admin/PlusMihomoView.vue'),
+    meta: {
+      requiresAuth: true,
+      requiresAdmin: true,
+      title: 'Plus Mihomo',
+      titleKey: 'plusMihomo.title',
+      descriptionKey: 'plusMihomo.description'
+    }
+  },
+  {
     path: '/admin/redeem',
     name: 'AdminRedeem',
     component: () => import('@/views/admin/RedeemView.vue'),

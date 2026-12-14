@@ -110,9 +110,29 @@ type Config struct {
 	BatchImage              BatchImageConfig              `mapstructure:"batch_image"`
 	ImageStorage            ImageStorageConfig            `mapstructure:"image_storage"`
 	Plugins                 PluginConfig                  `mapstructure:"plugins"`
+	Plus                    PlusConfig                    `mapstructure:"plus"`
 
 	// Enforce only API-key spending windows in simple mode.
 	SimpleModeKeyRateLimitEnabled bool `mapstructure:"simple_mode_key_rate_limit_enabled" yaml:"simple_mode_key_rate_limit_enabled"`
+}
+
+// PlusConfig contains configuration owned by sub2api-plus modules.
+// Secrets are intended to come from environment variables or protected server
+// configuration and must never be logged.
+type PlusConfig struct {
+	Mihomo PlusMihomoConfig `mapstructure:"mihomo"`
+}
+
+// PlusMihomoConfig controls the local mihomo controller and per-account
+// listener allocation used by plus account routing.
+type PlusMihomoConfig struct {
+	ControllerURL    string `mapstructure:"controller_url"`
+	ControllerSecret string `mapstructure:"controller_secret"`
+	ConfigPath       string `mapstructure:"config_path"`
+	ListenerHost     string `mapstructure:"listener_host"`
+	ListenerPortBase int    `mapstructure:"listener_port_base"`
+	MixedPort        int    `mapstructure:"mixed_port"`
+	PublishEnabled   bool   `mapstructure:"publish_enabled"`
 }
 
 // SimpleModeConfig controls optional behavior in simple mode.
@@ -2167,6 +2187,13 @@ func setDefaults() {
 	viper.SetDefault("gateway.min_output_tokens", 128)
 	viper.SetDefault("simple_mode.auto_create_default_groups", true)
 	viper.SetDefault("simple_mode.group_isolation", false)
+	viper.SetDefault("plus.mihomo.controller_url", "http://127.0.0.1:9090")
+	viper.SetDefault("plus.mihomo.controller_secret", "")
+	viper.SetDefault("plus.mihomo.config_path", "")
+	viper.SetDefault("plus.mihomo.listener_host", "127.0.0.1")
+	viper.SetDefault("plus.mihomo.listener_port_base", 18080)
+	viper.SetDefault("plus.mihomo.mixed_port", 7891)
+	viper.SetDefault("plus.mihomo.publish_enabled", false)
 	viper.SetDefault("simple_mode_key_rate_limit_enabled", false)
 
 	// Server

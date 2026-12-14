@@ -69,6 +69,9 @@ func RegisterAdminRoutes(
 		// 代理管理
 		registerProxyRoutes(admin, h, stepUpAuth)
 
+		// plus mihomo 管理
+		registerPlusMihomoRoutes(admin, h, stepUpAuth)
+
 		// 卡密管理
 		registerRedeemCodeRoutes(admin, h)
 
@@ -540,6 +543,29 @@ func registerProxyRoutes(admin *gin.RouterGroup, h *handler.Handlers, stepUpAuth
 		proxies.GET("/:id/accounts", h.Admin.Proxy.GetProxyAccounts)
 		proxies.POST("/batch-delete", h.Admin.Proxy.BatchDelete)
 		proxies.POST("/batch", h.Admin.Proxy.BatchCreate)
+	}
+}
+
+func registerPlusMihomoRoutes(admin *gin.RouterGroup, h *handler.Handlers, stepUpAuth middleware.StepUpAuthMiddleware) {
+	plus := admin.Group("/plus/mihomo")
+	{
+		plus.GET("/sources", h.Admin.Plus.ListSources)
+		plus.POST("/sources", h.Admin.Plus.CreateSource)
+		plus.POST("/sources/:id/reveal", gin.HandlerFunc(stepUpAuth), h.Admin.Plus.RevealSource)
+		plus.POST("/sources/:id/activate", h.Admin.Plus.ActivateSource)
+		plus.POST("/sources/:id/refresh", h.Admin.Plus.RefreshSource)
+		plus.GET("/sources/:id/snapshots", h.Admin.Plus.ListSnapshots)
+		plus.GET("/snapshots/:id/nodes", h.Admin.Plus.ListNodes)
+		plus.GET("/snapshots/:id/rules", h.Admin.Plus.ListRules)
+		plus.POST("/nodes/:id/measure", h.Admin.Plus.MeasureNode)
+		plus.GET("/measurements", h.Admin.Plus.ListMeasurements)
+		plus.GET("/rules", h.Admin.Plus.ListRuntimeRules)
+		plus.POST("/rules", h.Admin.Plus.CreateRuntimeRule)
+		plus.POST("/config/generate", h.Admin.Plus.GenerateRuntimeConfig)
+		plus.POST("/config/publish", h.Admin.Plus.PublishRuntimeConfig)
+		plus.GET("/config", h.Admin.Plus.GetRuntimeConfig)
+		plus.GET("/account-routes", h.Admin.Plus.ListAccountRoutes)
+		plus.PUT("/account-routes", h.Admin.Plus.SetAccountRoute)
 	}
 }
 

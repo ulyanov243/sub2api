@@ -2,6 +2,7 @@ package handler
 
 import (
 	"github.com/Wei-Shaw/sub2api/internal/handler/admin"
+	plusadmin "github.com/Wei-Shaw/sub2api/internal/plus"
 	"github.com/Wei-Shaw/sub2api/internal/securityaudit"
 )
 
@@ -43,6 +44,7 @@ type AdminHandlers struct {
 	Affiliate              *admin.AffiliateHandler
 	Compliance             *admin.ComplianceHandler
 	AuditLog               *admin.AuditLogHandler
+	Plus                   *plusadmin.AdminHandler
 }
 
 // Handlers contains all HTTP handlers

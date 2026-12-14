@@ -25,9 +25,12 @@ import (
 	dbgroup "github.com/Wei-Shaw/sub2api/ent/group"
 	dbpredicate "github.com/Wei-Shaw/sub2api/ent/predicate"
 	dbproxy "github.com/Wei-Shaw/sub2api/ent/proxy"
+	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/adminaccess"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
+	"github.com/Wei-Shaw/sub2api/internal/plus"
+	"github.com/Wei-Shaw/sub2api/internal/plus/mihomo"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/lib/pq"
 
@@ -112,6 +115,18 @@ func stripCodexFingerprintSeedFromExtraUpdate(extra map[string]any) map[string]a
 // 这是对外暴露的构造函数，返回接口类型以便于依赖注入。
 func NewAccountRepository(client *dbent.Client, sqlDB *sql.DB, schedulerCache service.SchedulerCache) service.AccountRepository {
 	return newAccountRepositoryWithSQL(client, sqlDB, schedulerCache)
+}
+
+// NewPlusAccountRepository adds the plus-owned read-side route overlay to the
+// upstream account repository. The underlying repository and schema remain
+// unchanged.
+func NewPlusAccountRepository(client *dbent.Client, sqlDB *sql.DB, schedulerCache service.SchedulerCache, cfg *config.Config) service.AccountRepository {
+	base := newAccountRepositoryWithSQL(client, sqlDB, schedulerCache)
+	if cfg == nil {
+		return base
+	}
+	runtime := mihomo.NewRuntimeAdapter(sqlDB, cfg.Plus.Mihomo)
+	return plus.NewRoutingAccountRepository(base, sqlDB, runtime)
 }
 
 // NewAdminAccountRepository exposes the account repository's atomic duplication capability

@@ -111,15 +111,16 @@ func truncateAuditExtraString(value string, limit int) string {
 
 // auditSensitiveReads 需要审计的敏感 GET 读取（method+FullPath → 动作名）。
 var auditSensitiveReads = map[string]string{
-	"GET /api/v1/admin/accounts/data":             "admin.accounts.export",
-	"GET /api/v1/admin/proxies/data":              "admin.proxies.export",
-	"GET /api/v1/admin/redeem-codes/export":       "admin.redeem_codes.export",
-	"GET /api/v1/admin/backups/:id/download-url":  "admin.backups.download",
-	"GET /api/v1/admin/settings/admin-api-key":    "admin.admin_api_key.read",
-	"GET /api/v1/admin/users/:id/api-keys":        "admin.users.api_keys.read",
-	"GET /api/v1/admin/groups/:id/api-keys":       "admin.groups.api_keys.read",
-	"GET /api/v1/admin/backups/s3-config":         "admin.backups.s3_config.read",
-	"GET /api/v1/admin/data-management/s3/config": "admin.data_management.s3_config.read",
+	"GET /api/v1/admin/accounts/data":                   "admin.accounts.export",
+	"GET /api/v1/admin/proxies/data":                    "admin.proxies.export",
+	"GET /api/v1/admin/redeem-codes/export":             "admin.redeem_codes.export",
+	"GET /api/v1/admin/backups/:id/download-url":        "admin.backups.download",
+	"GET /api/v1/admin/settings/admin-api-key":          "admin.admin_api_key.read",
+	"GET /api/v1/admin/users/:id/api-keys":              "admin.users.api_keys.read",
+	"GET /api/v1/admin/groups/:id/api-keys":             "admin.groups.api_keys.read",
+	"GET /api/v1/admin/backups/s3-config":               "admin.backups.s3_config.read",
+	"GET /api/v1/admin/data-management/s3/config":       "admin.data_management.s3_config.read",
+	"POST /api/v1/admin/plus/mihomo/sources/:id/reveal": "admin.plus.mihomo.subscription.reveal",
 }
 
 // auditActionOverrides 变更类请求的动作名精确映射（未命中时自动推导）。
@@ -132,6 +133,9 @@ var auditActionOverrides = map[string]string{
 	"POST /api/v1/user/totp/step-up":                          service.AuditActionStepUpVerify,
 	"POST /api/v1/admin/audit-logs/clear":                     service.AuditActionAuditLogClear,
 	"POST /api/v1/admin/accounts/data":                        "admin.accounts.import",
+	"POST /api/v1/admin/plus/mihomo/sources":                  "admin.plus.mihomo.subscription.create",
+	"POST /api/v1/admin/plus/mihomo/sources/:id/activate":     "admin.plus.mihomo.subscription.activate",
+	"POST /api/v1/admin/plus/mihomo/sources/:id/refresh":      "admin.plus.mihomo.subscription.refresh",
 	"POST /api/v1/admin/backups":                              "admin.backups.create",
 	"POST /api/v1/admin/backups/:id/restore":                  "admin.backups.restore",
 	"DELETE /api/v1/admin/backups/:id":                        "admin.backups.delete",
@@ -152,6 +156,7 @@ var auditBodyOmittedRoutes = map[string]struct{}{
 	"POST /api/v1/auth/passkey/login/finish":                    {},
 	"POST /api/v1/user/passkeys/register/finish":                {},
 	"POST /api/v1/admin/accounts/import/codex-session":          {},
+	"POST /api/v1/admin/plus/mihomo/sources":                    {},
 	"PUT /api/v1/admin/accounts/:id/ollama-cloud-usage/session": {},
 	"PUT /api/v1/admin/prompt-audit/config":                     {},
 	"POST /api/v1/admin/prompt-audit/endpoints/probe":           {},
