@@ -43,6 +43,28 @@ func (r *RoutingAccountRepository) GetByID(ctx context.Context, id int64) (*serv
 	return r.apply(ctx, account)
 }
 
+func (r *RoutingAccountRepository) Update(ctx context.Context, account *service.Account) error {
+	if account == nil {
+		return r.AccountRepository.Update(ctx, account)
+	}
+	clone := *account
+	routes, err := r.loadRoutes(ctx)
+	if err != nil {
+		return err
+	}
+	if _, routed := routes[account.ID]; routed {
+		original, err := r.AccountRepository.GetByID(ctx, account.ID)
+		if err != nil {
+			return err
+		}
+		if original != nil {
+			clone.ProxyID = original.ProxyID
+			clone.Proxy = original.Proxy
+		}
+	}
+	return r.AccountRepository.Update(ctx, &clone)
+}
+
 func (r *RoutingAccountRepository) GetByIDs(ctx context.Context, ids []int64) ([]*service.Account, error) {
 	accounts, err := r.AccountRepository.GetByIDs(ctx, ids)
 	if err != nil {
@@ -253,6 +275,9 @@ func (r *RoutingAccountRepository) apply(ctx context.Context, account *service.A
 		clone.ErrorMessage = "mihomo route returned an invalid proxy"
 		return &clone, nil
 	}
+	if account.ProxyID != nil {
+		proxy.ID = *account.ProxyID
+	}
 	clone := *account
 	clone.Proxy = proxy
 	return &clone, nil
@@ -290,6 +315,31 @@ func (r *RoutingAccountRepository) loadRoutes(ctx context.Context) (map[int64]in
 	r.loaded = time.Now()
 	r.routeMu.Unlock()
 	return routes, nil
+}
+
+// InvalidateRoutes is called after a plus route mutation. The short cache is
+// useful for normal gateway traffic, but a control-plane mutation must become
+// visible immediately rather than waiting for the TTL.
+func (r *RoutingAccountRepository) InvalidateRoutes() {
+	if r == nil {
+		return
+	}
+	r.routeMu.Lock()
+	r.loaded = time.Time{}
+	r.routes = make(map[int64]int64)
+	r.routeMu.Unlock()
+}
+
+// LoadRoutesForWrite exposes the cached route map to the thin repository
+// adapter without exporting the storage implementation itself.
+func (r *RoutingAccountRepository) LoadRoutesForWrite(ctx context.Context) (map[int64]int64, error) {
+	return r.loadRoutes(ctx)
+}
+
+// ApplyValuesForWrite applies the same route overlay to a bounded repository
+// result such as the OAuth refresh candidate page.
+func (r *RoutingAccountRepository) ApplyValuesForWrite(ctx context.Context, accounts []service.Account) ([]service.Account, error) {
+	return r.applyValues(ctx, accounts)
 }
 
 func proxyFromURL(raw string, previous *service.Proxy) (*service.Proxy, error) {

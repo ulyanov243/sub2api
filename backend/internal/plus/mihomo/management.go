@@ -51,6 +51,8 @@ type MeasurementStore struct {
 	resolver NodeProxyResolver
 }
 
+const measurementRetention = 90 * 24 * time.Hour
+
 // NewMeasurementStore keeps the resolver optional for isolated tests and
 // direct HTTP/SOCKS deployments. Production wiring passes the shared runtime
 // adapter so non-HTTP subscription protocols are measured through mihomo.
@@ -83,15 +85,18 @@ func (s *MeasurementStore) MeasureNode(ctx context.Context, nodeID int64) (Measu
 		proxyURL, err = NodeProxyURL(rawURI, rawConfig)
 	}
 	if err != nil {
-		return s.saveFailure(ctx, nodeID, snapshotID, err), nil
+		return s.saveFailure(ctx, nodeID, snapshotID, err)
 	}
 	exitInfo, latency, err := s.prober.ProbeProxy(ctx, proxyURL)
 	if err != nil {
-		return s.saveFailureWithLatency(ctx, nodeID, snapshotID, latency, err), nil
+		return s.saveFailureWithLatency(ctx, nodeID, snapshotID, latency, err)
 	}
-	ipScore := 100
-	if exitInfo.IP == "" {
-		ipScore = 0
+	var ipScore *int
+	if exitInfo != nil && exitInfo.IP != "" && exitInfo.CountryCode != "" {
+		// This is a data-completeness score, not a reputation score. Do not
+		// present it as IP quality until a real reputation provider is wired.
+		score := 100
+		ipScore = &score
 	}
 	proxyScore, qualityDetails := probeAIQuality(ctx, proxyURL)
 	if latency > 1500 && proxyScore > 70 {
@@ -107,7 +112,11 @@ func (s *MeasurementStore) MeasureNode(ctx context.Context, nodeID int64) (Measu
 	if proxyScore < 50 {
 		grade = "C"
 	}
-	return s.saveSuccess(ctx, nodeID, snapshotID, latency, exitInfo, ipScore, proxyScore, grade, qualityDetails)
+	result, saveErr := s.saveSuccess(ctx, nodeID, snapshotID, latency, exitInfo, ipScore, proxyScore, grade, qualityDetails)
+	if saveErr == nil {
+		_ = s.pruneMeasurements(ctx, nodeID)
+	}
+	return result, saveErr
 }
 
 func (s *MeasurementStore) ListLatest(ctx context.Context, countryCode string) ([]Measurement, error) {
@@ -118,8 +127,8 @@ func (s *MeasurementStore) ListLatest(ctx context.Context, countryCode string) (
 		       m.ip_quality_score, m.proxy_quality_score, COALESCE(m.quality_grade, ''),
 		       COALESCE(m.error_message, ''), m.details
 		FROM plus_mihomo_node_measurements m
-		JOIN (SELECT node_id, MAX(measured_at) measured_at FROM plus_mihomo_node_measurements GROUP BY node_id) latest
-		  ON latest.node_id = m.node_id AND latest.measured_at = m.measured_at
+		JOIN (SELECT DISTINCT ON (node_id) id FROM plus_mihomo_node_measurements ORDER BY node_id, measured_at DESC, id DESC) latest
+		  ON latest.id = m.id
 		WHERE ($1 = '' OR m.country_code = $1)
 		ORDER BY m.measured_at DESC, m.node_id ASC
 	`, strings.ToUpper(strings.TrimSpace(countryCode)))
@@ -140,6 +149,14 @@ func (s *MeasurementStore) ListLatest(ctx context.Context, countryCode string) (
 		result = append(result, item)
 	}
 	return result, rows.Err()
+}
+
+func (s *MeasurementStore) pruneMeasurements(ctx context.Context, nodeID int64) error {
+	_, err := s.db.ExecContext(ctx, `
+		DELETE FROM plus_mihomo_node_measurements
+		WHERE node_id = $1 AND measured_at < NOW() - $2::interval
+	`, nodeID, fmt.Sprintf("%d seconds", int(measurementRetention.Seconds())))
+	return err
 }
 
 func probeAIQuality(ctx context.Context, proxyURL string) (int, map[string]any) {
@@ -232,12 +249,15 @@ func intValue(value any) int {
 	}
 }
 
-func (s *MeasurementStore) saveSuccess(ctx context.Context, nodeID, snapshotID, latency int64, info *service.ProxyExitInfo, ipScore, proxyScore int, grade string, qualityDetails map[string]any) (Measurement, error) {
+func (s *MeasurementStore) saveSuccess(ctx context.Context, nodeID, snapshotID, latency int64, info *service.ProxyExitInfo, ipScore *int, proxyScore int, grade string, qualityDetails map[string]any) (Measurement, error) {
 	var result Measurement
 	if qualityDetails == nil {
 		qualityDetails = map[string]any{}
 	}
 	qualityDetails["probe"] = "shared_proxy_exit_info_prober"
+	if info == nil {
+		info = &service.ProxyExitInfo{}
+	}
 	details, _ := json.Marshal(qualityDetails)
 	err := s.db.QueryRowContext(ctx, `
 		INSERT INTO plus_mihomo_node_measurements
@@ -251,27 +271,29 @@ func (s *MeasurementStore) saveSuccess(ctx context.Context, nodeID, snapshotID, 
 	}
 	result.NodeID, result.SnapshotID, result.Status, result.LatencyMs = nodeID, snapshotID, "succeeded", &latency
 	result.ExitIP, result.Country, result.CountryCode, result.Region, result.City = info.IP, info.Country, strings.ToUpper(info.CountryCode), info.Region, info.City
-	result.IPQualityScore, result.ProxyQualityScore, result.QualityGrade = &ipScore, &proxyScore, grade
+	result.IPQualityScore, result.ProxyQualityScore, result.QualityGrade = ipScore, &proxyScore, grade
 	result.Details = qualityDetails
 	return result, nil
 }
 
-func (s *MeasurementStore) saveFailure(ctx context.Context, nodeID, snapshotID int64, err error) Measurement {
+func (s *MeasurementStore) saveFailure(ctx context.Context, nodeID, snapshotID int64, err error) (Measurement, error) {
 	return s.saveFailureWithLatency(ctx, nodeID, snapshotID, 0, err)
 }
 
-func (s *MeasurementStore) saveFailureWithLatency(ctx context.Context, nodeID, snapshotID, latency int64, cause error) Measurement {
+func (s *MeasurementStore) saveFailureWithLatency(ctx context.Context, nodeID, snapshotID, latency int64, cause error) (Measurement, error) {
 	message := cause.Error()
 	var result Measurement
-	_ = s.db.QueryRowContext(ctx, `
+	if err := s.db.QueryRowContext(ctx, `
 		INSERT INTO plus_mihomo_node_measurements (node_id, snapshot_id, status, latency_ms, error_message)
 		VALUES ($1,$2,'failed',NULLIF($3,0),$4) RETURNING id, measured_at
-	`, nodeID, snapshotID, latency, message).Scan(&result.ID, &result.MeasuredAt)
+	`, nodeID, snapshotID, latency, message).Scan(&result.ID, &result.MeasuredAt); err != nil {
+		return result, fmt.Errorf("save node measurement failure: %w", err)
+	}
 	result.NodeID, result.SnapshotID, result.Status, result.ErrorMessage = nodeID, snapshotID, "failed", message
 	if latency > 0 {
 		result.LatencyMs = &latency
 	}
-	return result
+	return result, nil
 }
 
 // BatchMeasure runs bounded concurrent measurement and returns cached rows.
@@ -294,7 +316,7 @@ func (s *MeasurementStore) BatchMeasure(ctx context.Context, nodeIDs []int64, co
 			defer func() { <-sem }()
 			item, err := s.MeasureNode(ctx, nodeID)
 			if err != nil {
-				item = s.saveFailure(ctx, nodeID, 0, err)
+				return
 			}
 			result[index] = item
 		}(index, nodeID)
@@ -313,6 +335,13 @@ type RuntimeConfig struct {
 }
 
 func GenerateRuntimeConfig(ctx context.Context, db *sql.DB) (RuntimeConfig, error) {
+	return GenerateRuntimeConfigWithEncryptor(ctx, db, nil)
+}
+
+// GenerateRuntimeConfigWithEncryptor keeps the runtime boundary ready for
+// encrypted node credentials. Existing snapshots remain readable while the
+// storage migration is rolled out; the encryptor is intentionally optional.
+func GenerateRuntimeConfigWithEncryptor(ctx context.Context, db *sql.DB, encryptor service.SecretEncryptor) (RuntimeConfig, error) {
 	if db == nil {
 		return RuntimeConfig{}, errors.New("nil plus database")
 	}
@@ -333,7 +362,7 @@ func GenerateRuntimeConfig(ctx context.Context, db *sql.DB) (RuntimeConfig, erro
 	}
 
 	rows, err := db.QueryContext(ctx, `
-		SELECT name, node_type, raw_config, COALESCE(raw_uri, '')
+		SELECT id, name, node_type, raw_config, COALESCE(raw_uri, '')
 		FROM plus_mihomo_subscription_nodes WHERE snapshot_id = $1 ORDER BY ordinal ASC
 	`, snapshotID)
 	if err != nil {
@@ -343,6 +372,8 @@ func GenerateRuntimeConfig(ctx context.Context, db *sql.DB) (RuntimeConfig, erro
 	proxies := make([]any, 0)
 	nodeListeners := make([]any, 0)
 	listenerPorts := make(map[int64]struct{})
+	proxyNamesByNode := make(map[int64]string)
+	usedProxyNames := make(map[string]struct{})
 	for rows.Next() {
 		var nodeID int64
 		var name, nodeType, rawURI string
@@ -350,18 +381,27 @@ func GenerateRuntimeConfig(ctx context.Context, db *sql.DB) (RuntimeConfig, erro
 		if err := rows.Scan(&nodeID, &name, &nodeType, &rawConfig, &rawURI); err != nil {
 			return RuntimeConfig{}, fmt.Errorf("scan runtime node: %w", err)
 		}
+		if err := decryptNodePayload(encryptor, &rawConfig, &rawURI); err != nil {
+			return RuntimeConfig{}, fmt.Errorf("decrypt runtime node %q: %w", name, err)
+		}
 		proxy, err := runtimeProxyConfigForRuntime(name, nodeType, rawConfig, rawURI)
 		if err != nil {
-			continue
+			return RuntimeConfig{}, fmt.Errorf("convert mihomo node %q: %w", name, err)
 		}
-		if strings.TrimSpace(fmt.Sprint(proxy["name"])) == "" {
-			proxy["name"] = fmt.Sprintf("plus-node-%d", nodeID)
+		proxyName := strings.TrimSpace(fmt.Sprint(proxy["name"]))
+		if proxyName == "" {
+			proxyName = fmt.Sprintf("plus-node-%d", nodeID)
 		}
+		if _, exists := usedProxyNames[proxyName]; exists {
+			proxyName = fmt.Sprintf("%s-%d", proxyName, nodeID)
+		}
+		if _, exists := usedProxyNames[proxyName]; exists {
+			return RuntimeConfig{}, fmt.Errorf("mihomo node proxy name collision at %q", proxyName)
+		}
+		proxy["name"] = proxyName
+		usedProxyNames[proxyName] = struct{}{}
+		proxyNamesByNode[nodeID] = proxyName
 		proxies = append(proxies, proxy)
-		listenerName := strings.TrimSpace(name)
-		if listenerName == "" {
-			listenerName = fmt.Sprintf("plus-node-%d", nodeID)
-		}
 		base := viper.GetInt("plus.mihomo.listener_port_base")
 		if base <= 0 || base > 60000 {
 			base = 18080
@@ -380,7 +420,7 @@ func GenerateRuntimeConfig(ctx context.Context, db *sql.DB) (RuntimeConfig, erro
 			"type":   "mixed",
 			"port":   listenerPort,
 			"listen": host,
-			"proxy":  listenerName,
+			"proxy":  proxyNamesByNode[nodeID],
 		})
 	}
 	if err := rows.Err(); err != nil {
@@ -401,7 +441,11 @@ func GenerateRuntimeConfig(ctx context.Context, db *sql.DB) (RuntimeConfig, erro
 		if err := ruleRows.Scan(&matchType, &pattern, &target); err != nil {
 			return RuntimeConfig{}, fmt.Errorf("scan runtime rule: %w", err)
 		}
-		rules = append(rules, fmt.Sprintf("%s,%s,%s", strings.ToUpper(matchType), pattern, target))
+		ruleType, err := mihomoRuleType(matchType)
+		if err != nil {
+			return RuntimeConfig{}, err
+		}
+		rules = append(rules, fmt.Sprintf("%s,%s,%s", ruleType, pattern, target))
 	}
 	if err := ruleRows.Err(); err != nil {
 		return RuntimeConfig{}, fmt.Errorf("iterate runtime rules: %w", err)
@@ -451,6 +495,54 @@ func GenerateRuntimeConfig(ctx context.Context, db *sql.DB) (RuntimeConfig, erro
 	}
 	result.SourceID, result.Version, result.Config, result.Status = &sourceID, version, config, "generated"
 	return result, nil
+}
+
+func mihomoRuleType(value string) (string, error) {
+	value = strings.ToLower(strings.TrimSpace(value))
+	known := map[string]string{
+		"domain":         "DOMAIN",
+		"domain_suffix":  "DOMAIN-SUFFIX",
+		"domain-keyword": "DOMAIN-KEYWORD",
+		"domain_keyword": "DOMAIN-KEYWORD",
+		"domain_regex":   "DOMAIN-REGEX",
+		"ip_cidr":        "IP-CIDR",
+		"ip-cidr":        "IP-CIDR",
+		"ip_cidr6":       "IP-CIDR6",
+		"ip-cidr6":       "IP-CIDR6",
+		"geoip":          "GEOIP",
+		"src_ip_cidr":    "SRC-IP-CIDR",
+		"src-ip-cidr":    "SRC-IP-CIDR",
+		"src_port":       "SRC-PORT",
+		"src-port":       "SRC-PORT",
+		"dst_port":       "DST-PORT",
+		"dst-port":       "DST-PORT",
+		"process_name":   "PROCESS-NAME",
+		"process-name":   "PROCESS-NAME",
+		"rule_set":       "RULE-SET",
+		"rule-set":       "RULE-SET",
+		"match":          "MATCH",
+	}
+	if mapped, ok := known[value]; ok {
+		return mapped, nil
+	}
+	upper := strings.ToUpper(value)
+	if strings.Contains(upper, "-") {
+		return upper, nil
+	}
+	return "", fmt.Errorf("unsupported mihomo rule match type %q", value)
+}
+
+func ValidateRuntimeRule(matchType, pattern, targetGroup string) error {
+	if _, err := mihomoRuleType(matchType); err != nil {
+		return err
+	}
+	if strings.TrimSpace(pattern) == "" {
+		return errors.New("mihomo rule pattern is required")
+	}
+	if strings.TrimSpace(targetGroup) == "" {
+		return errors.New("mihomo rule target group is required")
+	}
+	return nil
 }
 
 // RedactRuntimeConfig returns a response-safe copy. The persisted and
@@ -579,7 +671,7 @@ func ListAccountRoutes(ctx context.Context, db *sql.DB) ([]AccountRoute, error) 
 	return result, rows.Err()
 }
 
-func SetAccountRoute(ctx context.Context, db *sql.DB, accountID, nodeID int64, enabled bool, notes string) error {
+func SetAccountRoute(ctx context.Context, db *sql.DB, resolver NodeProxyResolver, accountID, nodeID int64, enabled bool, notes string) error {
 	if accountID <= 0 || nodeID <= 0 {
 		return errors.New("account ID and node ID are required")
 	}
@@ -599,9 +691,10 @@ func SetAccountRoute(ctx context.Context, db *sql.DB, accountID, nodeID int64, e
 			JOIN plus_mihomo_subscription_sources src ON src.id = snap.source_id
 			WHERE n.id = $1 AND src.is_active = TRUE AND snap.status = 'succeeded'
 			  AND snap.id = (
-				SELECT MAX(snap2.id)
+				SELECT snap2.id
 				FROM plus_mihomo_subscription_snapshots snap2
 				WHERE snap2.source_id = snap.source_id AND snap2.status = 'succeeded'
+				ORDER BY snap2.fetched_at DESC, snap2.id DESC LIMIT 1
 			  )
 		)
 	`, nodeID).Scan(&nodeExists); err != nil {
@@ -610,10 +703,119 @@ func SetAccountRoute(ctx context.Context, db *sql.DB, accountID, nodeID int64, e
 	if !nodeExists {
 		return fmt.Errorf("mihomo node %d is not in the latest active snapshot", nodeID)
 	}
-	_, err := db.ExecContext(ctx, `
-		INSERT INTO plus_mihomo_account_routes (account_id, node_id, enabled, notes, updated_at)
-		VALUES ($1,$2,$3,$4,NOW())
-		ON CONFLICT (account_id) DO UPDATE SET node_id=EXCLUDED.node_id, enabled=EXCLUDED.enabled, notes=EXCLUDED.notes, updated_at=NOW()
-	`, accountID, nodeID, enabled, notes)
-	return err
+	var runtimeProxyID any
+	if enabled {
+		if resolver == nil {
+			return errors.New("mihomo runtime resolver is not configured")
+		}
+		proxyURL, err := resolver.ResolveNodeProxy(ctx, nodeID)
+		if err != nil {
+			return fmt.Errorf("resolve mihomo node route: %w", err)
+		}
+		proxy, err := proxyFromRuntimeURL(proxyURL)
+		if err != nil {
+			return fmt.Errorf("invalid mihomo node route proxy: %w", err)
+		}
+		id, err := ensureRuntimeProxyRecord(ctx, db, nodeID, proxy)
+		if err != nil {
+			return fmt.Errorf("register mihomo route proxy: %w", err)
+		}
+		runtimeProxyID = id
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin account route update: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	var currentProxyID, storedOriginalProxyID, storedRuntimeProxyID sql.NullInt64
+	if err := tx.QueryRowContext(ctx, `
+		SELECT proxy_id FROM accounts WHERE id = $1 AND deleted_at IS NULL FOR UPDATE
+	`, accountID).Scan(&currentProxyID); err != nil {
+		return fmt.Errorf("lock account route target: %w", err)
+	}
+	if err := tx.QueryRowContext(ctx, `SELECT original_proxy_id, runtime_proxy_id FROM plus_mihomo_account_routes WHERE account_id = $1`, accountID).Scan(&storedOriginalProxyID, &storedRuntimeProxyID); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("load existing account route: %w", err)
+	}
+	if !enabled && storedRuntimeProxyID.Valid {
+		runtimeProxyID = storedRuntimeProxyID.Int64
+	}
+	originalProxyID := currentProxyID
+	if storedOriginalProxyID.Valid {
+		originalProxyID = storedOriginalProxyID
+	} else if storedRuntimeProxyID.Valid && currentProxyID.Valid && storedRuntimeProxyID.Int64 == currentProxyID.Int64 {
+		originalProxyID = sql.NullInt64{}
+	}
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO plus_mihomo_account_routes (account_id, node_id, enabled, notes, original_proxy_id, runtime_proxy_id, updated_at)
+		VALUES ($1,$2,$3,$4,$5,$6,NOW())
+		ON CONFLICT (account_id) DO UPDATE SET node_id=EXCLUDED.node_id, enabled=EXCLUDED.enabled, notes=EXCLUDED.notes,
+			original_proxy_id=COALESCE(plus_mihomo_account_routes.original_proxy_id, EXCLUDED.original_proxy_id),
+			runtime_proxy_id=EXCLUDED.runtime_proxy_id, updated_at=NOW()
+	`, accountID, nodeID, enabled, notes, nullableProxyID(originalProxyID), runtimeProxyID); err != nil {
+		return fmt.Errorf("save account route: %w", err)
+	}
+	if enabled {
+		if _, err := tx.ExecContext(ctx, `UPDATE accounts SET proxy_id=$2, updated_at=NOW() WHERE id=$1`, accountID, runtimeProxyID); err != nil {
+			return fmt.Errorf("apply account route proxy: %w", err)
+		}
+	} else if _, err := tx.ExecContext(ctx, `UPDATE accounts SET proxy_id=$2, updated_at=NOW() WHERE id=$1`, accountID, nullableProxyID(originalProxyID)); err != nil {
+		return fmt.Errorf("restore account proxy: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO scheduler_outbox (event_type, account_id)
+		VALUES ($1, $2)
+	`, service.SchedulerOutboxEventAccountChanged, accountID); err != nil {
+		return fmt.Errorf("enqueue account route refresh: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit account route update: %w", err)
+	}
+	return nil
+}
+
+func nullableProxyID(value sql.NullInt64) any {
+	if value.Valid {
+		return value.Int64
+	}
+	return nil
+}
+
+func proxyFromRuntimeURL(raw string) (*service.Proxy, error) {
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.Hostname() == "" {
+		return nil, errors.New("invalid proxy URL")
+	}
+	port, err := strconv.Atoi(parsed.Port())
+	if err != nil || port <= 0 || port > 65535 {
+		return nil, errors.New("invalid proxy port")
+	}
+	proxy := &service.Proxy{Protocol: strings.ToLower(parsed.Scheme), Host: parsed.Hostname(), Port: port, Status: service.StatusActive}
+	if parsed.User != nil {
+		proxy.Username = parsed.User.Username()
+		proxy.Password, _ = parsed.User.Password()
+	}
+	return proxy, nil
+}
+
+func ensureRuntimeProxyRecord(ctx context.Context, db *sql.DB, nodeID int64, proxy *service.Proxy) (int64, error) {
+	if db == nil || proxy == nil || nodeID <= 0 {
+		return 0, errors.New("invalid mihomo runtime proxy")
+	}
+	name := fmt.Sprintf("plus-mihomo-node-%d", nodeID)
+	var id int64
+	err := db.QueryRowContext(ctx, `SELECT id FROM proxies WHERE name=$1 AND deleted_at IS NULL ORDER BY id LIMIT 1`, name).Scan(&id)
+	if err == nil {
+		_, err = db.ExecContext(ctx, `
+			UPDATE proxies SET protocol=$2, host=$3, port=$4, username=NULLIF($5,''), password=NULLIF($6,''), status='active', deleted_at=NULL, updated_at=NOW()
+			WHERE id=$1
+		`, id, proxy.Protocol, proxy.Host, proxy.Port, proxy.Username, proxy.Password)
+		return id, err
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return 0, err
+	}
+	return id, db.QueryRowContext(ctx, `
+		INSERT INTO proxies (name, protocol, host, port, username, password, status, updated_at)
+		VALUES ($1,$2,$3,$4,NULLIF($5,''),NULLIF($6,''),'active',NOW()) RETURNING id
+	`, name, proxy.Protocol, proxy.Host, proxy.Port, proxy.Username, proxy.Password).Scan(&id)
 }

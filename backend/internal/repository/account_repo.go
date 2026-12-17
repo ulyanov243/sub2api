@@ -120,13 +120,129 @@ func NewAccountRepository(client *dbent.Client, sqlDB *sql.DB, schedulerCache se
 // NewPlusAccountRepository adds the plus-owned read-side route overlay to the
 // upstream account repository. The underlying repository and schema remain
 // unchanged.
-func NewPlusAccountRepository(client *dbent.Client, sqlDB *sql.DB, schedulerCache service.SchedulerCache, cfg *config.Config) service.AccountRepository {
+func NewPlusAccountRepository(client *dbent.Client, sqlDB *sql.DB, schedulerCache service.SchedulerCache, cfg *config.Config, encryptors ...service.SecretEncryptor) service.AccountRepository {
 	base := newAccountRepositoryWithSQL(client, sqlDB, schedulerCache)
 	if cfg == nil {
 		return base
 	}
-	runtime := mihomo.NewRuntimeAdapter(sqlDB, cfg.Plus.Mihomo)
-	return plus.NewRoutingAccountRepository(base, sqlDB, runtime)
+	runtime := mihomo.NewRuntimeAdapter(sqlDB, cfg.Plus.Mihomo, encryptors...)
+	return &plusAccountRepository{accountRepository: base, routeOverlay: plus.NewRoutingAccountRepository(base, sqlDB, runtime)}
+}
+
+// plusAccountRepository keeps the concrete upstream repository as the dynamic
+// type so all of its optional narrow interfaces remain available to services
+// (OAuth refresh, billing probes, Ollama usage, scheduler capacity, etc.). The
+// route overlay only replaces read-side account methods.
+type plusAccountRepository struct {
+	*accountRepository
+	routeOverlay service.AccountRepository
+}
+
+func (r *plusAccountRepository) InvalidateRoutes() {
+	if value, ok := r.routeOverlay.(interface{ InvalidateRoutes() }); ok {
+		value.InvalidateRoutes()
+	}
+}
+func (r *plusAccountRepository) Create(ctx context.Context, a *service.Account) error {
+	return r.accountRepository.Create(ctx, a)
+}
+func (r *plusAccountRepository) GetByID(ctx context.Context, id int64) (*service.Account, error) {
+	return r.routeOverlay.GetByID(ctx, id)
+}
+func (r *plusAccountRepository) GetByIDs(ctx context.Context, ids []int64) ([]*service.Account, error) {
+	return r.routeOverlay.GetByIDs(ctx, ids)
+}
+func (r *plusAccountRepository) GetByCRSAccountID(ctx context.Context, id string) (*service.Account, error) {
+	return r.routeOverlay.GetByCRSAccountID(ctx, id)
+}
+func (r *plusAccountRepository) FindByExtraField(ctx context.Context, key string, value any) ([]service.Account, error) {
+	return r.routeOverlay.FindByExtraField(ctx, key, value)
+}
+func (r *plusAccountRepository) List(ctx context.Context, p pagination.PaginationParams) ([]service.Account, *pagination.PaginationResult, error) {
+	return r.routeOverlay.List(ctx, p)
+}
+func (r *plusAccountRepository) ListWithFilters(ctx context.Context, p pagination.PaginationParams, platform, typ, status, search string, groupID int64, privacy string) ([]service.Account, *pagination.PaginationResult, error) {
+	return r.routeOverlay.ListWithFilters(ctx, p, platform, typ, status, search, groupID, privacy)
+}
+func (r *plusAccountRepository) ListAllWithFilters(ctx context.Context, platform, typ, status, search string, groupID int64, privacy string) ([]service.Account, error) {
+	return r.routeOverlay.ListAllWithFilters(ctx, platform, typ, status, search, groupID, privacy)
+}
+func (r *plusAccountRepository) ListByGroup(ctx context.Context, id int64) ([]service.Account, error) {
+	return r.routeOverlay.ListByGroup(ctx, id)
+}
+func (r *plusAccountRepository) ListActive(ctx context.Context) ([]service.Account, error) {
+	return r.routeOverlay.ListActive(ctx)
+}
+func (r *plusAccountRepository) ListByPlatform(ctx context.Context, platform string) ([]service.Account, error) {
+	return r.routeOverlay.ListByPlatform(ctx, platform)
+}
+func (r *plusAccountRepository) ListSchedulable(ctx context.Context) ([]service.Account, error) {
+	return r.routeOverlay.ListSchedulable(ctx)
+}
+func (r *plusAccountRepository) ListSchedulableByGroupID(ctx context.Context, id int64) ([]service.Account, error) {
+	return r.routeOverlay.ListSchedulableByGroupID(ctx, id)
+}
+func (r *plusAccountRepository) ListSchedulableByPlatform(ctx context.Context, platform string) ([]service.Account, error) {
+	return r.routeOverlay.ListSchedulableByPlatform(ctx, platform)
+}
+func (r *plusAccountRepository) ListSchedulableByGroupIDAndPlatform(ctx context.Context, id int64, platform string) ([]service.Account, error) {
+	return r.routeOverlay.ListSchedulableByGroupIDAndPlatform(ctx, id, platform)
+}
+func (r *plusAccountRepository) ListSchedulableByPlatforms(ctx context.Context, platforms []string) ([]service.Account, error) {
+	return r.routeOverlay.ListSchedulableByPlatforms(ctx, platforms)
+}
+func (r *plusAccountRepository) ListSchedulableByGroupIDAndPlatforms(ctx context.Context, id int64, platforms []string) ([]service.Account, error) {
+	return r.routeOverlay.ListSchedulableByGroupIDAndPlatforms(ctx, id, platforms)
+}
+func (r *plusAccountRepository) ListSchedulableUngroupedByPlatform(ctx context.Context, platform string) ([]service.Account, error) {
+	return r.routeOverlay.ListSchedulableUngroupedByPlatform(ctx, platform)
+}
+func (r *plusAccountRepository) ListSchedulableUngroupedByPlatforms(ctx context.Context, platforms []string) ([]service.Account, error) {
+	return r.routeOverlay.ListSchedulableUngroupedByPlatforms(ctx, platforms)
+}
+func (r *plusAccountRepository) ListModelAvailabilityCandidates(ctx context.Context, groupID *int64, platforms []string, include bool) ([]service.Account, error) {
+	return r.routeOverlay.ListModelAvailabilityCandidates(ctx, groupID, platforms, include)
+}
+func (r *plusAccountRepository) ListShadowsByParent(ctx context.Context, id int64) ([]*service.Account, error) {
+	return r.routeOverlay.ListShadowsByParent(ctx, id)
+}
+func (r *plusAccountRepository) Update(ctx context.Context, a *service.Account) error {
+	return r.routeOverlay.Update(ctx, a)
+}
+
+func (r *plusAccountRepository) UpdateWithAccountBillingSettings(ctx context.Context, a *service.Account, settings service.AccountBillingSettingsUpdate) error {
+	if a == nil {
+		return r.accountRepository.UpdateWithAccountBillingSettings(ctx, a, settings)
+	}
+	clone := *a
+	if overlay, ok := r.routeOverlay.(*plus.RoutingAccountRepository); ok {
+		if routes, err := overlay.LoadRoutesForWrite(ctx); err != nil {
+			return err
+		} else if _, routed := routes[a.ID]; routed {
+			original, err := r.accountRepository.GetByID(ctx, a.ID)
+			if err != nil {
+				return err
+			}
+			if original != nil {
+				clone.ProxyID = original.ProxyID
+				clone.Proxy = original.Proxy
+			}
+		}
+	}
+	return r.accountRepository.UpdateWithAccountBillingSettings(ctx, &clone, settings)
+}
+
+func (r *plusAccountRepository) ListOAuthRefreshCandidatePage(ctx context.Context, options service.OAuthRefreshPageOptions) (*service.OAuthRefreshCandidatePage, error) {
+	page, err := r.accountRepository.ListOAuthRefreshCandidatePage(ctx, options)
+	if err != nil || page == nil {
+		return page, err
+	}
+	// The route overlay is intentionally used here as well: OAuth refresh must
+	// observe the same per-account egress as normal gateway reads.
+	if overlay, ok := r.routeOverlay.(*plus.RoutingAccountRepository); ok {
+		page.Accounts, err = overlay.ApplyValuesForWrite(ctx, page.Accounts)
+	}
+	return page, err
 }
 
 // NewAdminAccountRepository exposes the account repository's atomic duplication capability

@@ -561,11 +561,16 @@ func registerPlusMihomoRoutes(admin *gin.RouterGroup, h *handler.Handlers, stepU
 		plus.GET("/measurements", h.Admin.Plus.ListMeasurements)
 		plus.GET("/rules", h.Admin.Plus.ListRuntimeRules)
 		plus.POST("/rules", h.Admin.Plus.CreateRuntimeRule)
+		plus.PATCH("/rules/:id", h.Admin.Plus.UpdateRuntimeRule)
+		plus.DELETE("/rules/:id", h.Admin.Plus.DeleteRuntimeRule)
 		plus.POST("/config/generate", h.Admin.Plus.GenerateRuntimeConfig)
 		plus.POST("/config/publish", h.Admin.Plus.PublishRuntimeConfig)
 		plus.GET("/config", h.Admin.Plus.GetRuntimeConfig)
+		plus.GET("/policy-group", h.Admin.Plus.GetPolicyGroup)
+		plus.PUT("/policy-group", h.Admin.Plus.SelectPolicyNode)
 		plus.GET("/account-routes", h.Admin.Plus.ListAccountRoutes)
 		plus.PUT("/account-routes", h.Admin.Plus.SetAccountRoute)
+		plus.DELETE("/account-routes/:id", h.Admin.Plus.DeleteAccountRoute)
 	}
 }
 

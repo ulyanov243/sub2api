@@ -129,6 +129,10 @@ type PlusMihomoConfig struct {
 	ControllerURL    string `mapstructure:"controller_url"`
 	ControllerSecret string `mapstructure:"controller_secret"`
 	ConfigPath       string `mapstructure:"config_path"`
+	// BaseConfigPath is an optional local copy of the currently running
+	// mihomo configuration. When set, plus uses it as the merge baseline and
+	// never replaces the operator-owned settings with a plus-only document.
+	BaseConfigPath   string `mapstructure:"base_config_path"`
 	ListenerHost     string `mapstructure:"listener_host"`
 	ListenerPortBase int    `mapstructure:"listener_port_base"`
 	MixedPort        int    `mapstructure:"mixed_port"`
@@ -2190,6 +2194,7 @@ func setDefaults() {
 	viper.SetDefault("plus.mihomo.controller_url", "http://127.0.0.1:9090")
 	viper.SetDefault("plus.mihomo.controller_secret", "")
 	viper.SetDefault("plus.mihomo.config_path", "")
+	viper.SetDefault("plus.mihomo.base_config_path", "")
 	viper.SetDefault("plus.mihomo.listener_host", "127.0.0.1")
 	viper.SetDefault("plus.mihomo.listener_port_base", 18080)
 	viper.SetDefault("plus.mihomo.mixed_port", 7891)

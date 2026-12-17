@@ -50,6 +50,12 @@ func TestStoreSaveSnapshotWritesNodesRulesAndStatusAtomically(t *testing.T) {
 	mock.ExpectExec("UPDATE plus_mihomo_subscription_sources").
 		WithArgs(int64(7), fetchedAt).
 		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec("UPDATE accounts a").
+		WithArgs(int64(7), int64(11)).
+		WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectExec("DELETE FROM plus_mihomo_account_routes").
+		WithArgs(int64(7), int64(11)).
+		WillReturnResult(sqlmock.NewResult(0, 0))
 	mock.ExpectCommit()
 
 	store, err := NewStore(db)
@@ -68,4 +74,12 @@ func TestStoreSaveSnapshotWritesNodesRulesAndStatusAtomically(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, int64(11), snapshotID)
 	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestRedactRawConfigRedactsEmbeddedURI(t *testing.T) {
+	redacted := RedactRawConfig([]byte(`{"type":"trojan","uri":"trojan://secret@example.com:443?sni=example.com&token=abc"}`))
+	got := string(redacted)
+	require.NotContains(t, got, "secret")
+	require.NotContains(t, got, "token=abc")
+	require.Contains(t, got, "example.com")
 }

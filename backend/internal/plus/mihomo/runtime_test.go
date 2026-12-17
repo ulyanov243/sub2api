@@ -35,6 +35,34 @@ func TestRuntimeProxyConfigRejectsUnsupportedURI(t *testing.T) {
 	require.Contains(t, err.Error(), "supported mihomo runtime adapter")
 }
 
+func TestRuntimeProxyConfigSupportsCommonURIProtocols(t *testing.T) {
+	tests := []struct {
+		name, uri, nodeType, wantType string
+	}{
+		{"vless", "vless://uuid@example.com:443?security=tls&type=ws&path=%2Fai", "vless", "vless"},
+		{"hysteria", "hysteria://secret@example.com:443?sni=example.com", "hysteria", "hysteria"},
+		{"hysteria2", "hysteria2://secret@example.com:443?sni=example.com", "hysteria2", "hysteria2"},
+		{"tuic", "tuic://uuid:secret@example.com:443?sni=example.com", "tuic", "tuic"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			got, err := runtimeProxyConfigForRuntime(test.name, test.nodeType, nil, test.uri)
+			require.NoError(t, err)
+			require.Equal(t, test.wantType, got["type"])
+			require.Equal(t, "example.com", got["server"])
+		})
+	}
+}
+
+func TestRuntimeProxyConfigSupportsBase64ShadowsocksURI(t *testing.T) {
+	got, err := runtimeProxyConfigForRuntime("ss", "ss", nil, "ss://YWVzLTEyOC1nY206c2VjcmV0QGV4YW1wbGUuY29tOjQ0Mw==")
+	require.NoError(t, err)
+	require.Equal(t, "ss", got["type"])
+	require.Equal(t, "aes-128-gcm", got["cipher"])
+	require.Equal(t, "secret", got["password"])
+	require.Equal(t, "example.com", got["server"])
+}
+
 func TestControllerClientPublishesConfigPathWithoutConfigContent(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		require.Equal(t, http.MethodPut, r.Method)
@@ -49,6 +77,30 @@ func TestControllerClientPublishesConfigPathWithoutConfigContent(t *testing.T) {
 
 	client := NewControllerClient(server.URL, "controller-secret")
 	require.NoError(t, client.PublishConfig(context.Background(), "/var/lib/sub2api-plus/generated.yaml"))
+}
+
+func TestControllerClientReadsPolicyGroupAndSelectsNode(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		require.Equal(t, "Bearer controller-secret", r.Header.Get("Authorization"))
+		if r.Method == http.MethodGet {
+			require.Equal(t, "/proxies/AI", r.URL.Path)
+			_, _ = w.Write([]byte(`{"name":"AI","type":"Selector","now":"Tokyo","all":["Tokyo","New York"]}`))
+			return
+		}
+		require.Equal(t, http.MethodPut, r.Method)
+		require.Equal(t, "/proxies/AI", r.URL.Path)
+		var body map[string]string
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+		require.Equal(t, "New York", body["name"])
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+
+	client := NewControllerClient(server.URL, "controller-secret")
+	state, err := client.GetPolicyGroup(context.Background(), "AI")
+	require.NoError(t, err)
+	require.Equal(t, "Tokyo", state.Now)
+	require.NoError(t, client.SelectPolicyNode(context.Background(), "AI", "New York"))
 }
 
 func TestRedactRuntimeConfigRemovesNodeCredentials(t *testing.T) {
