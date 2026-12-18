@@ -138,6 +138,22 @@ export async function publishPlusMihomoRuntimeConfig(): Promise<void> {
   await apiClient.post('/admin/plus/mihomo/config/publish')
 }
 
+export interface PlusMihomoPolicyGroup {
+  name: string
+  type?: string
+  now?: string
+  all?: string[]
+}
+
+export async function getPlusMihomoPolicyGroup(group = 'AI'): Promise<PlusMihomoPolicyGroup> {
+  const response = await apiClient.get<PlusMihomoPolicyGroup>('/admin/plus/mihomo/policy-group', { params: { group } })
+  return response.data
+}
+
+export async function selectPlusMihomoPolicyNode(group: string, node: string): Promise<void> {
+  await apiClient.put('/admin/plus/mihomo/policy-group', { group, node })
+}
+
 export interface PlusMihomoAccountRoute {
   account_id: number
   account_name: string
@@ -174,4 +190,16 @@ export async function setPlusMihomoAccountRoute(input: {
   notes?: string
 }): Promise<void> {
   await apiClient.put('/admin/plus/mihomo/account-routes', input)
+}
+
+export async function deletePlusMihomoAccountRoute(accountId: number): Promise<void> {
+  await apiClient.delete(`/admin/plus/mihomo/account-routes/${accountId}`)
+}
+
+export async function updatePlusMihomoRuntimeRule(id: number, input: Partial<Pick<PlusMihomoRuntimeRule, 'name' | 'provider' | 'match_type' | 'pattern' | 'target_group' | 'enabled' | 'priority'>>): Promise<void> {
+  await apiClient.patch(`/admin/plus/mihomo/rules/${id}`, input)
+}
+
+export async function deletePlusMihomoRuntimeRule(id: number): Promise<void> {
+  await apiClient.delete(`/admin/plus/mihomo/rules/${id}`)
 }

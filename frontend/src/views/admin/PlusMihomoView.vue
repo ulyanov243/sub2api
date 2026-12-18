@@ -13,6 +13,11 @@ import {
   listPlusMihomoRuntimeRules,
   listPlusMihomoAccountRoutes,
   setPlusMihomoAccountRoute,
+  deletePlusMihomoAccountRoute,
+  updatePlusMihomoRuntimeRule,
+  deletePlusMihomoRuntimeRule,
+  getPlusMihomoPolicyGroup,
+  selectPlusMihomoPolicyNode,
   type PlusMihomoRuntimeRule,
   type PlusMihomoAccountRoute,
   listPlusMihomoRules,
@@ -25,7 +30,10 @@ import {
   type PlusMihomoRule,
   type PlusMihomoSnapshot,
   type PlusMihomoSource,
+  type PlusMihomoPolicyGroup,
 } from '@/api/plusMihomo'
+import { list as listAccounts } from '@/api/admin/accounts'
+import type { AccountListItem } from '@/types'
 import { useAppStore } from '@/stores/app'
 
 const { t } = useI18n()
@@ -41,6 +49,9 @@ const measurements = ref<PlusMihomoMeasurement[]>([])
 const countryFilter = ref('')
 const runtimeRules = ref<PlusMihomoRuntimeRule[]>([])
 const accountRoutes = ref<PlusMihomoAccountRoute[]>([])
+const accounts = ref<AccountListItem[]>([])
+const policyGroup = ref<PlusMihomoPolicyGroup>({ name: 'AI', now: '', all: [] })
+const selectedPolicyNode = ref('')
 const ruleForm = ref({ name: '', provider: '', pattern: '', target_group: 'AI', priority: 100 })
 const routeForm = ref({ account_id: '', node_id: '', notes: '' })
 const visibleNodes = computed(() => {
@@ -179,8 +190,53 @@ function formatTime(value?: string | null) {
 
 async function loadPlusMetadata() {
   try {
+    const [rulesResult, routesResult, accountsResult] = await Promise.all([
+      listPlusMihomoRuntimeRules(),
+      listPlusMihomoAccountRoutes(),
+      listAccounts(1, 100, { status: 'active' }),
+    ])
+    runtimeRules.value = rulesResult
+    accountRoutes.value = routesResult
+    accounts.value = accountsResult.items
+  } catch (error) {
+    appStore.showError(messageOf(error))
+  }
+}
+
+async function loadPolicyGroup() {
+  try {
+    policyGroup.value = await getPlusMihomoPolicyGroup('AI')
+    selectedPolicyNode.value = policyGroup.value.now || ''
+  } catch {
+    // The control API may intentionally be disabled in local development.
+  }
+}
+
+async function selectPolicyNode() {
+  if (!selectedPolicyNode.value) return
+  try {
+    await selectPlusMihomoPolicyNode('AI', selectedPolicyNode.value)
+    await loadPolicyGroup()
+    appStore.showSuccess(t('plusMihomo.policySelected'))
+  } catch (error) {
+    appStore.showError(messageOf(error))
+  }
+}
+
+async function toggleRule(rule: PlusMihomoRuntimeRule) {
+  try {
+    await updatePlusMihomoRuntimeRule(rule.id, { enabled: !rule.enabled })
     runtimeRules.value = await listPlusMihomoRuntimeRules()
-    accountRoutes.value = await listPlusMihomoAccountRoutes()
+  } catch (error) {
+    appStore.showError(messageOf(error))
+  }
+}
+
+async function removeRule(rule: PlusMihomoRuntimeRule) {
+  if (!window.confirm(`${t('plusMihomo.deleteRule')} ${rule.name}?`)) return
+  try {
+    await deletePlusMihomoRuntimeRule(rule.id)
+    runtimeRules.value = await listPlusMihomoRuntimeRules()
   } catch (error) {
     appStore.showError(messageOf(error))
   }
@@ -212,8 +268,18 @@ async function saveRoute() {
   }
 }
 
+async function removeRoute(route: PlusMihomoAccountRoute) {
+  if (!window.confirm(`${t('plusMihomo.deleteRoute')} #${route.account_id}?`)) return
+  try {
+    await deletePlusMihomoAccountRoute(route.account_id)
+    accountRoutes.value = await listPlusMihomoAccountRoutes()
+  } catch (error) {
+    appStore.showError(messageOf(error))
+  }
+}
+
 onMounted(async () => {
-  await Promise.all([loadSources(), loadPlusMetadata()])
+  await Promise.all([loadSources(), loadPlusMetadata(), loadPolicyGroup()])
 })
 </script>
 
@@ -224,7 +290,7 @@ onMounted(async () => {
         <h1 class="text-2xl font-semibold text-gray-900 dark:text-white">{{ t('plusMihomo.title') }}</h1>
         <p class="mt-1 text-sm text-gray-500 dark:text-gray-400">{{ t('plusMihomo.description') }}</p>
       </div>
-      <div class="flex gap-2"><button class="btn btn-secondary" :disabled="loading" @click="loadSources">{{ t('common.refresh') }}</button><button class="btn btn-secondary" @click="generateConfig">{{ t('plusMihomo.generateConfig') }}</button><button class="btn btn-primary" @click="publishConfig">{{ t('plusMihomo.publishConfig') }}</button></div>
+      <div class="flex flex-wrap gap-2"><div class="flex items-center gap-2"><select v-model="selectedPolicyNode" class="input"><option value="">{{ t('plusMihomo.currentNode') }}</option><option v-for="node in policyGroup.all" :key="node" :value="node">{{ node }}</option></select><button class="btn btn-secondary" :disabled="!selectedPolicyNode" @click="selectPolicyNode">{{ t('plusMihomo.selectNode') }}</button></div><button class="btn btn-secondary" :disabled="loading" @click="loadSources">{{ t('common.refresh') }}</button><button class="btn btn-secondary" @click="generateConfig">{{ t('plusMihomo.generateConfig') }}</button><button class="btn btn-primary" @click="publishConfig">{{ t('plusMihomo.publishConfig') }}</button></div>
     </div>
 
     <section class="card p-5">
@@ -275,7 +341,7 @@ onMounted(async () => {
           <button class="btn btn-primary" :disabled="!ruleForm.name || !ruleForm.provider || !ruleForm.pattern">{{ t('plusMihomo.addRule') }}</button>
         </form>
         <div class="mt-4 divide-y divide-gray-100 dark:divide-dark-700">
-          <div v-for="rule in runtimeRules" :key="rule.id" class="py-2 text-sm"><span class="font-medium">{{ rule.name }}</span><span class="ml-2 text-gray-500">{{ rule.pattern }} → {{ rule.target_group }}</span></div>
+          <div v-for="rule in runtimeRules" :key="rule.id" class="flex items-center justify-between gap-3 py-2 text-sm"><div><span class="font-medium">{{ rule.name }}</span><span class="ml-2 text-gray-500">{{ rule.pattern }} → {{ rule.target_group }}</span></div><div class="flex gap-2"><button class="btn btn-secondary btn-sm" @click="toggleRule(rule)">{{ rule.enabled ? '禁用' : '启用' }}</button><button class="btn btn-secondary btn-sm" @click="removeRule(rule)">{{ t('plusMihomo.deleteRule') }}</button></div></div>
           <div v-if="!runtimeRules.length" class="py-2 text-sm text-gray-500">{{ t('plusMihomo.noRules') }}</div>
         </div>
       </div>
@@ -283,13 +349,13 @@ onMounted(async () => {
         <h2 class="text-lg font-semibold">{{ t('plusMihomo.accountRoutes') }}</h2>
         <p class="mt-1 text-xs text-gray-500">{{ t('plusMihomo.accountRouteHint') }}</p>
         <form class="mt-4 grid gap-2 md:grid-cols-3" @submit.prevent="saveRoute">
-          <input v-model="routeForm.account_id" class="input" type="number" min="1" :placeholder="t('plusMihomo.accountId')" />
-          <input v-model="routeForm.node_id" class="input" type="number" min="1" :placeholder="t('plusMihomo.nodeId')" />
+          <select v-model="routeForm.account_id" class="input"><option value="">{{ t('plusMihomo.accountId') }}</option><option v-for="account in accounts" :key="account.id" :value="String(account.id)">#{{ account.id }} {{ account.name }}</option></select>
+          <select v-model="routeForm.node_id" class="input"><option value="">{{ t('plusMihomo.nodeId') }}</option><option v-for="node in nodes" :key="node.id" :value="String(node.id)">#{{ node.id }} {{ node.name || t('plusMihomo.unnamed') }}</option></select>
           <button class="btn btn-primary" :disabled="!routeForm.account_id || !routeForm.node_id">{{ t('plusMihomo.saveRoute') }}</button>
           <input v-model="routeForm.notes" class="input md:col-span-3" :placeholder="t('plusMihomo.routeNotes')" />
         </form>
         <div class="mt-4 divide-y divide-gray-100 dark:divide-dark-700">
-          <div v-for="route in accountRoutes" :key="route.account_id" class="py-2 text-sm"><span class="font-medium">#{{ route.account_id }} {{ route.account_name || '-' }}</span><span class="ml-2 text-gray-500">→ #{{ route.node_id }} {{ route.node_name || '-' }}</span></div>
+          <div v-for="route in accountRoutes" :key="route.account_id" class="flex items-center justify-between gap-3 py-2 text-sm"><div><span class="font-medium">#{{ route.account_id }} {{ route.account_name || '-' }}</span><span class="ml-2 text-gray-500">→ #{{ route.node_id }} {{ route.node_name || '-' }}</span></div><button class="btn btn-secondary btn-sm" @click="removeRoute(route)">{{ t('plusMihomo.deleteRoute') }}</button></div>
           <div v-if="!accountRoutes.length" class="py-2 text-sm text-gray-500">{{ t('plusMihomo.noRoutes') }}</div>
         </div>
       </div>

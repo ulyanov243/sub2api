@@ -52,6 +52,11 @@ export default {
     saveRoute: '保存路由',
     routeNotes: '备注',
     noRoutes: '暂无账号路由',
+    deleteRule: '删除规则',
+    deleteRoute: '解除路由',
+    currentNode: '当前生效节点',
+    selectNode: '切换节点',
+    policySelected: '当前节点已切换',
     never: '从未刷新'
   }
 }

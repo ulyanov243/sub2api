@@ -11,7 +11,9 @@ export default {
     refreshed: 'Subscription refreshed',
     measured: 'Node measurement saved',
     configGenerated: 'Runtime configuration generated',
+    configPublished: 'Runtime configuration published to mihomo',
     generateConfig: 'Generate runtime config',
+    publishConfig: 'Publish to mihomo',
     measure: 'Measure node',
     activated: 'Subscription activated',
     failed: 'Operation failed',
@@ -50,6 +52,11 @@ export default {
     saveRoute: 'Save route',
     routeNotes: 'Notes',
     noRoutes: 'No account routes',
+    deleteRule: 'Delete rule',
+    deleteRoute: 'Remove route',
+    currentNode: 'Current active node',
+    selectNode: 'Switch node',
+    policySelected: 'Active node switched',
     never: 'Never'
   }
 }
