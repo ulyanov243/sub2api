@@ -12,6 +12,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/handler"
 	pkghttputil "github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/websearch"
+	plusaudit "github.com/Wei-Shaw/sub2api/internal/plus/audit"
 	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 
@@ -23,9 +24,17 @@ import (
 
 // ProviderSet 提供服务器层的依赖
 var ProviderSet = wire.NewSet(
+	ProvideAuditService,
 	ProvideRouter,
 	ProvideHTTPServer,
 )
+
+func ProvideAuditService(cfg *config.Config) *plusaudit.Service {
+	if cfg == nil {
+		return plusaudit.New(config.PlusAuditConfig{}, slog.Default())
+	}
+	return plusaudit.New(cfg.Plus.Audit, slog.Default())
+}
 
 // ProvideRouter 提供路由器
 func ProvideRouter(
@@ -43,6 +52,7 @@ func ProvideRouter(
 	settingService *service.SettingService,
 	compositeResolver *service.CompositeRouteResolver,
 	redisClient *redis.Client,
+	auditService *plusaudit.Service,
 ) *gin.Engine {
 	if cfg.Server.Mode == "release" {
 		gin.SetMode(gin.ReleaseMode)
@@ -88,7 +98,7 @@ func ProvideRouter(
 		service.SetWebSearchManager(websearch.NewManager(configs, redisClient))
 	})
 
-	return SetupRouter(r, handlers, jwtAuth, optionalJWTAuth, adminAuth, apiKeyAuth, auditLog, stepUpAuth, apiKeyService, subscriptionService, opsService, settingService, compositeResolver, cfg, redisClient)
+	return SetupRouter(r, handlers, jwtAuth, optionalJWTAuth, adminAuth, apiKeyAuth, auditLog, stepUpAuth, apiKeyService, subscriptionService, opsService, settingService, compositeResolver, cfg, redisClient, auditService.Middleware())
 }
 
 func configureTrustedProxies(r *gin.Engine, cfg config.ServerConfig) {

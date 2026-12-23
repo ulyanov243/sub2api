@@ -14,6 +14,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/handler"
 	"github.com/Wei-Shaw/sub2api/internal/payment"
+	plusaudit "github.com/Wei-Shaw/sub2api/internal/plus/audit"
 	"github.com/Wei-Shaw/sub2api/internal/repository"
 	"github.com/Wei-Shaw/sub2api/internal/securityaudit"
 	"github.com/Wei-Shaw/sub2api/internal/server"
@@ -151,6 +152,7 @@ func provideCleanup(
 	openAIAutoReset *service.OpenAIQuotaAutoResetService,
 	promptAudit *securityaudit.PromptService,
 	pluginManager *service.PluginManager,
+	auditService *plusaudit.Service,
 ) func() {
 	return provideAppLifecycle(
 		entClient,
@@ -205,6 +207,7 @@ func provideCleanup(
 		openAIAutoReset,
 		promptAudit,
 		pluginManager,
+		auditService,
 	).Cleanup
 }
 
@@ -261,6 +264,7 @@ func provideAppLifecycle(
 	openAIAutoReset *service.OpenAIQuotaAutoResetService,
 	promptAudit *securityaudit.PromptService,
 	pluginManager *service.PluginManager,
+	auditService *plusaudit.Service,
 ) *AppLifecycle {
 	type cleanupStep struct {
 		name string
@@ -445,6 +449,12 @@ func provideAppLifecycle(
 			// any drain-triggered background stop), so a slow background job never delays
 			// flushing billing/usage/audit buffers before closing Redis and Ent.
 			requestSupportSteps := []cleanupStep{
+				{"PlusAuditService", func() error {
+					if auditService != nil {
+						auditService.Close()
+					}
+					return nil
+				}},
 				{"DigestSessionStore", func() error {
 					if digestSessions != nil {
 						digestSessions.Close()

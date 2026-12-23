@@ -123,6 +123,18 @@ type Config struct {
 // configuration and must never be logged.
 type PlusConfig struct {
 	Mihomo PlusMihomoConfig `mapstructure:"mihomo"`
+	Audit  PlusAuditConfig  `mapstructure:"audit"`
+}
+
+// PlusAuditConfig controls the optional in-process model-call audit observer.
+// The observer is fail-open and must never make the gateway wait for storage.
+type PlusAuditConfig struct {
+	Enabled       bool   `mapstructure:"enabled"`
+	QueueSize     int    `mapstructure:"queue_size"`
+	WorkerCount   int    `mapstructure:"worker_count"`
+	MaxBodyBytes  int64  `mapstructure:"max_body_bytes"`
+	SpoolDir      string `mapstructure:"spool_dir"`
+	SpoolMaxBytes int64  `mapstructure:"spool_max_bytes"`
 }
 
 // PlusMihomoConfig controls the local mihomo controller and per-account
@@ -2218,6 +2230,12 @@ func setDefaults() {
 	viper.SetDefault("plus.mihomo.listener_port_base", 18080)
 	viper.SetDefault("plus.mihomo.mixed_port", 7891)
 	viper.SetDefault("plus.mihomo.publish_enabled", false)
+	viper.SetDefault("plus.audit.enabled", false)
+	viper.SetDefault("plus.audit.queue_size", 256)
+	viper.SetDefault("plus.audit.worker_count", 2)
+	viper.SetDefault("plus.audit.max_body_bytes", int64(256*1024))
+	viper.SetDefault("plus.audit.spool_dir", "")
+	viper.SetDefault("plus.audit.spool_max_bytes", int64(1*1024*1024*1024))
 	viper.SetDefault("simple_mode_key_rate_limit_enabled", false)
 
 	// Server
