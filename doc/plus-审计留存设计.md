@@ -1,6 +1,6 @@
 # sub2api-plus 审计留存设计
 
-> 状态：第一阶段连接点、配置、有界队列、本地 JSON spool、故障隔离和应用生命周期接入已实现。OSS 正文、PostgreSQL 索引、协议解析和管理查询仍在后续阶段。
+> 状态：第一阶段连接点、有界队列、本地回退 sink、OSS 正文上传、PostgreSQL 审计索引、故障隔离和应用生命周期接入已实现。Responses 和 Chat Completions 的结构化解析已接入后台 worker，Anthropic/Gemini 解析、恢复重试和管理查询仍在后续阶段。
 >
 > 记录日期：2026-12-23（Asia/Shanghai）
 >
@@ -329,12 +329,27 @@ mihomo 的启停和审计的启停互不影响。mihomo 不可用时，审计仍
 - `backend/internal/plus/audit/` 已提供独立 `Service`、Gin middleware、有界队列、固定 worker、请求/响应有界采样、SHA-256、身份上下文读取和普通 panic 隔离。
 - 网关在 `/v1/`、`/v1beta/`、Codex、Antigravity 和无前缀兼容入口的主要模型 POST 路由挂载审计 middleware。middleware 不读取凭据头，不等待 worker，不改变原有响应写入和流式发送。
 - `plus.audit.enabled=false` 时不创建队列和 worker，路由直接沿用原有网关路径。
-- `plus.audit.spool_dir` 配置后，worker 使用私有目录、临时文件、`fsync` 和原子 rename 写入单条 JSON 记录，并受 `plus.audit.spool_max_bytes` 限制。当前实现用于连接点验证和在途记录验证，不能视为最终 OSS 长期正文仓库。
+- `plus.audit.spool_dir` 配置后，worker 使用私有目录、临时文件、`fsync` 和原子 rename 写入单条 JSON 记录，并受 `plus.audit.spool_max_bytes` 限制。该目录继续作为远程存储失败时的本地回退和阶段性恢复入口，不能视为 OSS 长期正文仓库。
+- `plus.audit.postgres_enabled=true` 时，后台 sink 将审计元数据写入 plus 自有的 `plus_audit_captures`、`plus_audit_bodies` 和 `plus_audit_attempts` 表。迁移文件为 `backend/internal/plus/migrations/002_audit.sql`，使用既有独立的 `plus_schema_migrations` 记录表和 plus Advisory Lock。
+- `plus.audit.oss_enabled=true` 且配置完整时，后台 sink 使用 S3 兼容 API 上传 gzip 压缩的请求和响应原始字节。对象 key 按 UTC 日期、capture ID 和 body 类型组织，并把对象 key、ETag、原始字节数、SHA-256 和上传状态写入 PostgreSQL。
+- 远程 sink 只在后台 worker 中运行。远程初始化失败时自动回到现有本地 sink。远程写入失败时尽力保留本地副本并返回存储错误，使审计缺口可见，同时不影响模型响应。
+- Responses 和 Chat Completions 的 SSE、非流式 JSON、工具调用、终止状态和解析缺口在后台 worker 中生成结构化摘要。解析不会进入请求路径，摘要和 `parser_version` 会随审计记录写入本地 sink 或 PostgreSQL。
 - 审计专属配置超限时自动关闭审计并保持 Sub2API 启动。middleware finalization panic、sink panic、worker panic、队列满、spool 超容量、请求取消、下游写失败和 SSE 完成未知状态均有局部处理或原因码，不改变业务响应。
 - 审计服务已经接入应用生命周期，关闭时先停止接纳新任务，再 drain 队列并等待 worker 退出。
 - 已增加审计关闭、响应保持不变、身份字段关联、有限正文采样、sink/worker 故障恢复、队列缺口、spool 容量和 SSE 状态测试。后端 `go test ./...` 已通过。
 
-当前实现仍有明确边界。记录暂存为有限原始字节，默认 sink 只写结构化日志，尚未写入 OSS 或 PostgreSQL，也尚未接入 LLMLiteLog 的 Responses、Chat Completions、Anthropic 和 Gemini 结构化解析器。采集范围保持当前宽口径，正文原样保存是企业内部审计决策，后续重点是存储、解析、查询和容量治理。
+当前实现仍有明确边界。OSS 对象读取、长期保留策略、分区和真实 PostgreSQL/OSS 环境验收仍未完成。采集范围保持当前宽口径，正文原样保存是企业内部审计决策。
+
+### 12.2 本轮 review 修复结果
+
+- plus 迁移拆分为 mihomo 与 audit 两条执行入口。Sub2API 上游迁移失败仍按原语义处理，plus mihomo 或 audit 迁移失败只记录日志并继续启动。`plus.audit.enabled=false` 时不会执行 audit 迁移。
+- 远程存储要求 PostgreSQL 与 OSS 成对启用。配置不完整时自动回到私有本地 spool。未配置 `spool_dir` 时使用 `DATA_DIR/plus-audit-spool`，没有 `DATA_DIR` 时使用 `./data/plus-audit-spool`。
+- worker 估算队列、并发 worker、双正文、解析和 gzip 临时副本的内存预算。超限时仅关闭审计模块。
+- 解析器异常会记录 `parser:parser_failed` 并继续保存原始请求和响应。Responses reasoning summary 事件记录 `reasoning_summary_unsupported`，不会伪装为完整解析。
+- 增加 Anthropic Messages 和 Gemini 原生响应的最小结构化摘要，增加上游响应 request ID 字段。
+- spool 启动时扫描有限数量的 JSON 记录，损坏文件改名保留，恢复记录标记 `spool_recovered`。远程写入失败最多进行两次有界后台重试，成功后删除已恢复的 spool 文件。
+- `plus_audit_attempts.finished_at` 改为可空，started 记录只有结束时才写完成时间。
+- 增加管理员状态、列表、详情、失败任务列表和正文读取接口，列表支持 request ID、用户、模型、状态和时间过滤。正文读取写入 `plus_audit_body_access_logs`。接口复用 Sub2API 管理员鉴权。
 
 ### 第二阶段：协议解析和查询
 
