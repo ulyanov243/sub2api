@@ -3,6 +3,7 @@ package server
 
 import (
 	"context"
+	"database/sql"
 	"log"
 	"log/slog"
 	"net/http"
@@ -29,11 +30,11 @@ var ProviderSet = wire.NewSet(
 	ProvideHTTPServer,
 )
 
-func ProvideAuditService(cfg *config.Config) *plusaudit.Service {
+func ProvideAuditService(cfg *config.Config, db *sql.DB) *plusaudit.Service {
 	if cfg == nil {
 		return plusaudit.New(config.PlusAuditConfig{}, slog.Default())
 	}
-	return plusaudit.New(cfg.Plus.Audit, slog.Default())
+	return plusaudit.NewWithDatabase(cfg.Plus.Audit, db, slog.Default())
 }
 
 // ProvideRouter 提供路由器

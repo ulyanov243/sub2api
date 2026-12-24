@@ -13,7 +13,7 @@ import (
 func TestPlusMigrationNamesAreIndependentFromUpstreamNumbering(t *testing.T) {
 	names, err := MigrationNames()
 	require.NoError(t, err)
-	require.Equal(t, []string{"001_mihomo_plus.sql"}, names)
+	require.Equal(t, []string{"001_mihomo_plus.sql", "002_audit.sql"}, names)
 	for _, name := range names {
 		require.NotContains(t, name, "253_")
 	}

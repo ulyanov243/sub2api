@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -50,36 +51,43 @@ const (
 // Body fields contain at most MaxBodyBytes from configuration. The current
 // enterprise-internal audit policy intentionally preserves captured bodies as-is.
 type Record struct {
-	ID                string    `json:"id"`
-	StartedAt         time.Time `json:"started_at"`
-	FinishedAt        time.Time `json:"finished_at"`
-	DurationMS        int64     `json:"duration_ms"`
-	Method            string    `json:"method"`
-	Path              string    `json:"path"`
-	Protocol          string    `json:"protocol"`
-	Status            int       `json:"status"`
-	Stream            bool      `json:"stream"`
-	ClientRequestID   string    `json:"client_request_id,omitempty"`
-	RequestID         string    `json:"request_id,omitempty"`
-	UserID            int64     `json:"user_id,omitempty"`
-	APIKeyID          int64     `json:"api_key_id,omitempty"`
-	GroupID           int64     `json:"group_id,omitempty"`
-	AccountID         int64     `json:"account_id,omitempty"`
-	Model             string    `json:"model,omitempty"`
-	Platform          string    `json:"platform,omitempty"`
-	RemoteAddr        string    `json:"remote_addr,omitempty"`
-	UserAgent         string    `json:"user_agent,omitempty"`
-	RequestBody       []byte    `json:"request_body,omitempty"`
-	ResponseBody      []byte    `json:"response_body,omitempty"`
-	RequestSHA256     string    `json:"request_sha256,omitempty"`
-	ResponseSHA256    string    `json:"response_sha256,omitempty"`
-	RequestComplete   bool      `json:"request_complete"`
-	ResponseComplete  bool      `json:"response_complete"`
-	ResponseStarted   bool      `json:"response_started"`
-	ResponseState     string    `json:"response_state,omitempty"`
-	RequestTruncated  bool      `json:"request_truncated"`
-	ResponseTruncated bool      `json:"response_truncated"`
-	Issues            []string  `json:"issues,omitempty"`
+	ID                   string          `json:"id"`
+	StartedAt            time.Time       `json:"started_at"`
+	FinishedAt           time.Time       `json:"finished_at"`
+	DurationMS           int64           `json:"duration_ms"`
+	Method               string          `json:"method"`
+	Path                 string          `json:"path"`
+	Protocol             string          `json:"protocol"`
+	Status               int             `json:"status"`
+	Stream               bool            `json:"stream"`
+	ClientRequestID      string          `json:"client_request_id,omitempty"`
+	RequestID            string          `json:"request_id,omitempty"`
+	UserID               int64           `json:"user_id,omitempty"`
+	APIKeyID             int64           `json:"api_key_id,omitempty"`
+	GroupID              int64           `json:"group_id,omitempty"`
+	AccountID            int64           `json:"account_id,omitempty"`
+	Model                string          `json:"model,omitempty"`
+	Platform             string          `json:"platform,omitempty"`
+	RemoteAddr           string          `json:"remote_addr,omitempty"`
+	UserAgent            string          `json:"user_agent,omitempty"`
+	RequestBody          []byte          `json:"request_body,omitempty"`
+	ResponseBody         []byte          `json:"response_body,omitempty"`
+	UpstreamRequestID    string          `json:"upstream_request_id,omitempty"`
+	RequestSHA256        string          `json:"request_sha256,omitempty"`
+	ResponseSHA256       string          `json:"response_sha256,omitempty"`
+	RequestComplete      bool            `json:"request_complete"`
+	ResponseComplete     bool            `json:"response_complete"`
+	ResponseStarted      bool            `json:"response_started"`
+	ResponseState        string          `json:"response_state,omitempty"`
+	ParserVersion        string          `json:"parser_version,omitempty"`
+	ResponseSummary      json.RawMessage `json:"response_summary,omitempty"`
+	ProtocolComplete     bool            `json:"protocol_complete"`
+	ParserComplete       bool            `json:"parser_complete"`
+	ConversationComplete bool            `json:"conversation_complete"`
+	RequestTruncated     bool            `json:"request_truncated"`
+	ResponseTruncated    bool            `json:"response_truncated"`
+	Issues               []string        `json:"issues,omitempty"`
+	RetryCount           int             `json:"-"`
 }
 
 // Sink is the persistence boundary. Implementations must be independent of
@@ -104,6 +112,7 @@ type Service struct {
 	storeErrors  atomic.Uint64
 	workerPanics atomic.Uint64
 	lastGap      atomic.Value
+	db           *sql.DB
 }
 
 // GapSnapshot exposes bounded in-memory capture loss state for operations and
@@ -120,6 +129,13 @@ type GapSnapshot struct {
 // New creates an audit service. When disabled, it allocates no queue, workers,
 // or storage and Middleware returns immediately.
 func New(cfg config.PlusAuditConfig, loggers ...*slog.Logger) *Service {
+	return NewWithDatabase(cfg, nil, loggers...)
+}
+
+// NewWithDatabase constructs the optional audit service with access to the
+// shared PostgreSQL pool. The database is only used by the background sink.
+// Request middleware never performs database or object-storage work.
+func NewWithDatabase(cfg config.PlusAuditConfig, db *sql.DB, loggers ...*slog.Logger) *Service {
 	var logger *slog.Logger
 	if len(loggers) > 0 {
 		logger = loggers[0]
@@ -127,7 +143,7 @@ func New(cfg config.PlusAuditConfig, loggers ...*slog.Logger) *Service {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	service := &Service{logger: logger, stop: make(chan struct{}), closed: make(chan struct{}), maxBodyBytes: defaultMaxBodyBytes}
+	service := &Service{logger: logger, stop: make(chan struct{}), closed: make(chan struct{}), maxBodyBytes: defaultMaxBodyBytes, db: db}
 	if !cfg.Enabled {
 		close(service.closed)
 		return service
@@ -150,21 +166,39 @@ func New(cfg config.PlusAuditConfig, loggers ...*slog.Logger) *Service {
 	if maxBodyBytes == 0 {
 		maxBodyBytes = defaultMaxBodyBytes
 	}
-	if maxBodyBytes < 0 || maxBodyBytes > 64*1024*1024 || maxBodyBytes > maxBufferedBytes/int64(queueSize) {
+	if maxBodyBytes < 0 || maxBodyBytes > 64*1024*1024 || !safeMemoryBudget(queueSize, workers, maxBodyBytes) {
 		logger.Warn("plus audit disabled because its configuration exceeds fail-open limits",
-			"queue_size", queueSize, "max_body_bytes", maxBodyBytes, "max_buffered_bytes", maxBufferedBytes)
+			"queue_size", queueSize, "worker_count", workers, "max_body_bytes", maxBodyBytes, "max_buffered_bytes", maxBufferedBytes)
 		close(service.closed)
 		return service
 	}
 	service.maxBodyBytes = maxBodyBytes
 	service.queue = make(chan Record, queueSize)
-	service.sink = newConfiguredSink(cfg.SpoolDir, cfg.SpoolMaxBytes, logger)
+	service.sink = newConfiguredSink(cfg, db, logger)
 	service.enabled.Store(true)
 	for i := 0; i < workers; i++ {
 		service.wg.Add(1)
 		go service.worker()
 	}
+	service.recoverSpool()
 	return service
+}
+
+func safeMemoryBudget(queueSize, workers int, maxBodyBytes int64) bool {
+	if queueSize <= 0 || workers <= 0 || maxBodyBytes <= 0 {
+		return false
+	}
+	queueBytes := int64(queueSize) * 2 * maxBodyBytes
+	parserBytes := int64(workers) * minInt64(8*1024*1024, 2*maxBodyBytes)
+	gzipBytes := int64(workers) * minInt64(2*maxBodyBytes, 16*1024*1024)
+	return queueBytes+parserBytes+gzipBytes <= maxBufferedBytes
+}
+
+func minInt64(a, b int64) int64 {
+	if a < b {
+		return a
+	}
+	return b
 }
 
 // Middleware returns the thin Gin connection point used by the gateway group.
@@ -277,10 +311,69 @@ func (s *Service) store(record Record) {
 	}()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
+	record = parseResponseSummary(record)
 	if err := s.sink.Store(ctx, record); err != nil {
 		s.storeErrors.Add(1)
 		s.markGap(storeFailed)
 		s.logger.Error("plus audit capture store failed", "capture_id", record.ID, "reason", storeFailed, "error", err)
+		if record.RetryCount < 2 && s.enabled.Load() {
+			record.RetryCount++
+			record.Issues = appendUniqueIssue(record.Issues, "store_retry_scheduled")
+			time.AfterFunc(time.Duration(record.RetryCount)*time.Second, func() {
+				if s.enabled.Load() {
+					s.submit(record)
+				}
+			})
+		}
+		return
+	}
+	if hasIssue(record.Issues, "spool_recovered") {
+		removeSpoolRecord(s.sink, record.ID)
+	}
+}
+
+func hasIssue(issues []string, wanted string) bool {
+	for _, issue := range issues {
+		if issue == wanted {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Service) recoverSpool() {
+	fs := findFileSink(s.sink)
+	if fs == nil {
+		return
+	}
+	records, err := fs.Pending(1024)
+	if err != nil {
+		s.logger.Warn("plus audit spool recovery scan failed", "error", err)
+		return
+	}
+	for _, record := range records {
+		record.Issues = appendUniqueIssue(record.Issues, "spool_recovered")
+		s.submit(record)
+	}
+	if len(records) > 0 {
+		s.logger.Info("plus audit spool recovery queued", "count", len(records))
+	}
+}
+
+func findFileSink(sink Sink) *fileSink {
+	switch value := sink.(type) {
+	case *fileSink:
+		return value
+	case *fallbackSink:
+		return findFileSink(value.fallback)
+	default:
+		return nil
+	}
+}
+
+func removeSpoolRecord(sink Sink, id string) {
+	if fs := findFileSink(sink); fs != nil {
+		_ = fs.Remove(id)
 	}
 }
 
@@ -490,6 +583,15 @@ func buildRecord(c *gin.Context, started time.Time, request, response *boundedCa
 		RequestTruncated:  request.truncated,
 		ResponseTruncated: response.truncated,
 	}
+	for _, header := range []string{"x-upstream-request-id", "xai-request-id", "request-id", "x-request-id"} {
+		if value := strings.TrimSpace(writer.Header().Get(header)); value != "" {
+			if header == "x-request-id" && (value == record.RequestID || value == record.ClientRequestID) {
+				continue
+			}
+			record.UpstreamRequestID = boundedString(value, 256)
+			break
+		}
+	}
 	if request.truncated {
 		record.Issues = append(record.Issues, requestBodyTruncated)
 	}
@@ -625,14 +727,47 @@ func bodyHash(body []byte) string {
 
 type logSink struct{ logger *slog.Logger }
 
-func newConfiguredSink(dir string, maxBytes int64, logger *slog.Logger) Sink {
-	if strings.TrimSpace(dir) != "" {
-		if maxBytes <= 0 {
-			maxBytes = defaultSpoolMaxBytes
+func newConfiguredSink(cfg config.PlusAuditConfig, db *sql.DB, logger *slog.Logger) Sink {
+	spoolDir := strings.TrimSpace(cfg.SpoolDir)
+	if spoolDir == "" {
+		if base := strings.TrimSpace(os.Getenv("DATA_DIR")); base != "" {
+			spoolDir = filepath.Join(base, "plus-audit-spool")
+		} else {
+			spoolDir = filepath.Join("data", "plus-audit-spool")
 		}
-		return &fileSink{dir: dir, maxBytes: maxBytes, logger: logger}
 	}
-	return logSink{logger: logger}
+	local := localSink(spoolDir, cfg.SpoolMaxBytes, logger)
+	if !cfg.PostgresEnabled && !cfg.OSSEnabled {
+		return local
+	}
+	if !cfg.PostgresEnabled || !cfg.OSSEnabled {
+		logger.Warn("plus audit remote storage requires both postgres_enabled and oss_enabled; using local spool")
+		return local
+	}
+	remote, err := newRemoteSink(context.Background(), cfg, db)
+	if err != nil {
+		logger.Warn("plus audit remote storage disabled; using local sink", "error", sanitizeStorageError(err))
+		return local
+	}
+	return &fallbackSink{primary: remote, fallback: local}
+}
+
+func localSink(dir string, maxBytes int64, logger *slog.Logger) Sink {
+	if maxBytes <= 0 {
+		maxBytes = defaultSpoolMaxBytes
+	}
+	return &fileSink{dir: dir, maxBytes: maxBytes, logger: logger}
+}
+
+func sanitizeStorageError(err error) string {
+	if err == nil {
+		return ""
+	}
+	text := err.Error()
+	for _, secret := range []string{"access_key_id", "access_key_secret", "security_token"} {
+		text = strings.ReplaceAll(text, secret, "credential")
+	}
+	return boundedString(text, 256)
 }
 
 func (s logSink) Store(_ context.Context, record Record) error {
@@ -714,4 +849,51 @@ func (s *fileSink) Store(_ context.Context, record Record) error {
 	}
 	s.usedBytes += int64(len(payload))
 	return nil
+}
+
+func (s *fileSink) Pending(limit int) ([]Record, error) {
+	if s == nil || strings.TrimSpace(s.dir) == "" {
+		return nil, nil
+	}
+	if limit <= 0 {
+		limit = 1024
+	}
+	if err := os.MkdirAll(s.dir, 0700); err != nil {
+		return nil, err
+	}
+	entries, err := os.ReadDir(s.dir)
+	if err != nil {
+		return nil, err
+	}
+	records := make([]Record, 0, minInt(limit, len(entries)))
+	for _, entry := range entries {
+		if len(records) >= limit || entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
+			continue
+		}
+		data, readErr := os.ReadFile(filepath.Join(s.dir, entry.Name()))
+		if readErr != nil {
+			continue
+		}
+		var record Record
+		if json.Unmarshal(data, &record) != nil || strings.TrimSpace(record.ID) == "" {
+			_ = os.Rename(filepath.Join(s.dir, entry.Name()), filepath.Join(s.dir, entry.Name()+".corrupt"))
+			continue
+		}
+		records = append(records, record)
+	}
+	return records, nil
+}
+
+func (s *fileSink) Remove(id string) error {
+	if s == nil || strings.TrimSpace(id) == "" {
+		return nil
+	}
+	return os.Remove(filepath.Join(s.dir, id+".json"))
+}
+
+func minInt(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
 }

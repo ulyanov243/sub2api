@@ -547,6 +547,9 @@ func registerProxyRoutes(admin *gin.RouterGroup, h *handler.Handlers, stepUpAuth
 }
 
 func registerPlusMihomoRoutes(admin *gin.RouterGroup, h *handler.Handlers, stepUpAuth middleware.StepUpAuthMiddleware) {
+	if h.Admin.Plus != nil {
+		h.Admin.Plus.RegisterAuditRoutes(admin)
+	}
 	plus := admin.Group("/plus/mihomo")
 	{
 		plus.GET("/sources", h.Admin.Plus.ListSources)

@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log"
 	"log/slog"
 	"strings"
 	"time"
@@ -137,13 +138,21 @@ func InitEnt(cfg *config.Config) (*ent.Client, *sql.DB, error) {
 	migrationCtx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
 	if err := initializeDatabaseWithRetry(migrationCtx, func(ctx context.Context) error {
-		if err := applyMigrationsFS(ctx, drv.DB(), migrations.FS); err != nil {
-			return err
-		}
-		return plusmigrations.Apply(ctx, drv.DB())
+		return applyMigrationsFS(ctx, drv.DB(), migrations.FS)
 	}); err != nil {
 		_ = drv.Close() // 迁移失败时关闭驱动，避免资源泄露
 		return nil, nil, err
+	}
+	// Plus modules are optional extensions. Their schemas use a separate
+	// history table and advisory lock, and a failure is isolated to the module
+	// instead of preventing the upstream gateway from starting.
+	if err := plusmigrations.ApplyMihomo(migrationCtx, drv.DB()); err != nil {
+		log.Printf("plus mihomo migrations unavailable, continuing without plus mihomo schema: %v", err)
+	}
+	if cfg.Plus.Audit.Enabled {
+		if err := plusmigrations.ApplyAudit(migrationCtx, drv.DB()); err != nil {
+			log.Printf("plus audit migrations unavailable, continuing with audit fail-open fallback: %v", err)
+		}
 	}
 
 	// 创建 Ent 客户端，绑定到已配置的数据库驱动。

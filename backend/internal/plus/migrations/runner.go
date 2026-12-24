@@ -35,7 +35,36 @@ func Apply(ctx context.Context, db *sql.DB) error {
 	return applyFS(ctx, db, FS)
 }
 
+// ApplyMihomo applies only the mihomo-owned plus migrations. It is kept
+// separate from audit so an audit schema problem cannot affect the gateway or
+// the mihomo management module.
+func ApplyMihomo(ctx context.Context, db *sql.DB) error {
+	return applyNamed(ctx, db, []string{"001_mihomo_plus.sql"})
+}
+
+// ApplyAudit applies only the audit-owned plus migrations. Callers should
+// invoke this only when the audit module is enabled.
+func ApplyAudit(ctx context.Context, db *sql.DB) error {
+	return applyNamed(ctx, db, []string{"002_audit.sql"})
+}
+
 func applyFS(ctx context.Context, db *sql.DB, migrationsFS fs.FS) error {
+	files, err := fs.Glob(migrationsFS, "*.sql")
+	if err != nil {
+		return fmt.Errorf("list plus migrations: %w", err)
+	}
+	sort.Strings(files)
+	return applyFiles(ctx, db, migrationsFS, files)
+}
+
+func applyNamed(ctx context.Context, db *sql.DB, names []string) error {
+	if db == nil {
+		return errors.New("nil database")
+	}
+	return applyFiles(ctx, db, FS, names)
+}
+
+func applyFiles(ctx context.Context, db *sql.DB, migrationsFS fs.FS, files []string) error {
 	conn, err := db.Conn(ctx)
 	if err != nil {
 		return fmt.Errorf("acquire plus migration connection: %w", err)
@@ -54,12 +83,6 @@ func applyFS(ctx context.Context, db *sql.DB, migrationsFS fs.FS) error {
 	if _, err := conn.ExecContext(ctx, schemaMigrationsTable); err != nil {
 		return fmt.Errorf("create plus_schema_migrations: %w", err)
 	}
-
-	files, err := fs.Glob(migrationsFS, "*.sql")
-	if err != nil {
-		return fmt.Errorf("list plus migrations: %w", err)
-	}
-	sort.Strings(files)
 
 	for _, filename := range files {
 		content, err := fs.ReadFile(migrationsFS, filename)

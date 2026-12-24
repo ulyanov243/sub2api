@@ -13,6 +13,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/response"
+	plusaudit "github.com/Wei-Shaw/sub2api/internal/plus/audit"
 	"github.com/Wei-Shaw/sub2api/internal/plus/mihomo"
 	"github.com/Wei-Shaw/sub2api/internal/plus/mihomo/subscription"
 	"github.com/Wei-Shaw/sub2api/internal/service"
@@ -30,6 +31,23 @@ type AdminHandler struct {
 	runtime      mihomo.NodeProxyResolver
 	accountRepo  service.AccountRepository
 	scheduler    service.SchedulerCache
+	auditService *plusaudit.Service
+}
+
+// SetAuditService attaches the optional audit management routes to the
+// already-authenticated upstream admin router. It does not affect mihomo
+// management behavior when audit is disabled.
+func (h *AdminHandler) SetAuditService(auditService *plusaudit.Service) {
+	if h != nil {
+		h.auditService = auditService
+	}
+}
+
+func (h *AdminHandler) RegisterAuditRoutes(adminGroup *gin.RouterGroup) {
+	if h == nil || h.auditService == nil || adminGroup == nil {
+		return
+	}
+	h.auditService.RegisterRoutes(adminGroup.Group("/plus/audit"))
 }
 
 func NewAdminHandler(db *sql.DB, encryptor service.SecretEncryptor, prober service.ProxyExitInfoProber, runtime *mihomo.RuntimeAdapter, deps ...any) (*AdminHandler, error) {
